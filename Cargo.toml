@@ -1,0 +1,22 @@
+[package]
+name = "jaque"
+version = "0.1.0"
+edition = "2021"
+description = "Lichess en la terminal"
+license = "MIT"
+
+[dependencies]
+crossterm = "0.28"                                    # raw mode, teclas, mouse, foco
+ureq = { version = "2", features = ["json"] }         # HTTP bloqueante, sin runtime async
+serde_json = "1"
+shakmaty = "0.27"                                     # reglas del ajedrez: jugadas legales, SAN, FEN
+unicode-width = "0.2"
+sha2 = "0.10"                                         # OAuth PKCE
+base64 = "0.22"
+getrandom = "0.2"
+flate2 = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
