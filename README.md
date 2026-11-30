@@ -6,10 +6,24 @@ Hecho como rymus: un solo loop recibe mensajes (teclas, mouse, las líneas que m
 
 ## Instalar
 
+**Un Mac con Apple silicon:** descarga el último archivo de [Releases](https://github.com/Skryensya/jaque/releases).
+
 ```sh
-cargo install --path .
-jaque
+tar -xzf jaque-v*-aarch64-apple-darwin.tar.gz
+cd jaque-v*-aarch64-apple-darwin
+xattr -d com.apple.quarantine jaque 2>/dev/null   # el binario no está firmado
+./jaque
 ```
+
+**Desde el código** (cualquier Mac o Linux, con Rust):
+
+```sh
+git clone https://github.com/Skryensya/jaque.git
+cd jaque
+cargo install --path .
+```
+
+Para el tablero de análisis conviene tener Stockfish (`brew install stockfish`); sin él, jaque usa la evaluación en la nube de Lichess.
 
 La primera vez, `⏎` abre Lichess en el navegador, das permiso a jaque y vuelves. El token se guarda en `~/.jaque/token` (solo tú puedes leerlo). Otras formas de entrar: `jaque --token lip_…` o `LICHESS_TOKEN=… jaque`. Para salir: `jaque logout`, o Config → Salir de la cuenta, que además revoca el token.
 
