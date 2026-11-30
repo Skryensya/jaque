@@ -32,6 +32,14 @@ impl App {
         let (w, h) = (w.max(20), h.max(6));
         self.hits = Default::default();
         self.img_used = false;
+        // the picture sent last frame is decoded by now: it goes on screen as the old one leaves, in one instant
+        if let Some(p) = self.img_pending.take() {
+            self.out.push(crate::image::show(p.id, p.row, p.col, p.cols, p.rows));
+            if let Some((_, old)) = self.img {
+                self.out.push(crate::image::delete(old));
+            }
+            self.img = Some((p.key, p.id));
+        }
         let accent = self.accent();
         // before signing in there is nowhere to go: only the name
         let tabs = if self.api.is_some() { self.tabs() } else { vec![] };
@@ -39,6 +47,7 @@ impl App {
             Tab::Home => "Inicio",
             Tab::Game => "Partida",
             Tab::History => "Historial",
+            Tab::Analysis if self.puzzle().is_some() => "Reto",
             Tab::Analysis => "Análisis",
             Tab::Config => "Config",
         }).collect();
@@ -106,9 +115,9 @@ impl App {
             ui::overlay(&mut body, &ui::modal("Un momento", &lines, &["Cancelar".to_string()], 0, false, accent, w.saturating_sub(4)), w);
         }
 
-        // an image shown last time and not this time goes away
+        // a board picture not drawn this time goes, and so does one waiting to be shown
         if !self.img_used {
-            if let Some((_, id)) = self.img.take() {
+            for id in self.img.take().map(|i| i.1).into_iter().chain(self.img_pending.take().map(|p| p.id)) {
                 self.out.push(crate::image::delete(id));
             }
         }
@@ -132,6 +141,7 @@ impl App {
     }
 
     fn hint_list(&self) -> Vec<(&'static str, &'static str)> {
+        const TAB_KEYS: [&str; 7] = ["1", "1", "1–2", "1–3", "1–4", "1–5", "1–6"];
         if self.help {
             return vec![("cualquier tecla", "cierra")];
         }
@@ -158,7 +168,7 @@ impl App {
                     Some(Row::Challenge(_)) => k.extend([("⏎", "aceptar"), ("x", "rechazar")]),
                     _ => k.push(("← →", "columna")),
                 }
-                k.extend([("r", "actualizar"), ("1–5", "pestañas"), ("?", "teclas"), ("q", "salir")]);
+                k.extend([("r", "actualizar"), (TAB_KEYS[self.tabs().len().min(TAB_KEYS.len() - 1)], "pestañas"), ("?", "teclas"), ("q", "salir")]);
                 k
             }
             Tab::Game if self.entry_active() => {
@@ -182,13 +192,13 @@ impl App {
                 if self.input() == "mixta" {
                     k.push(("←↑↓→ ⏎", "cursor"));
                 }
-                k.extend([("^e", "chat"), ("^f", "girar"), ("^v", "vista"), ("[ ] { }", "rotar"), (history, "repasar"), ("^d", "tablas"), ("^r", "rendirse"), ("Esc", "inicio"), ("?", "teclas")]);
+                k.extend([("^e", "chat"), ("^f", "girar"), ("^v", "vista"), ("< > + -", "cámara"), (history, "repasar"), ("^d", "tablas"), ("^r", "rendirse"), ("Esc", "inicio"), ("?", "teclas")]);
                 k
             }
             Tab::Game => match &self.game {
                 Some(g) if g.finished() => vec![("a", "analizarla"), ("n", "otra igual"), ("⇧← →", "repasar"), ("o", "en Lichess"), ("f", "girar"), ("Esc", "inicio"), ("?", "teclas")],
                 Some(g) => {
-                    let mut k = vec![("←↑↓→", "cursor"), ("⏎", "elegir"), ("/", "escribir"), ("m", "chat"), ("f", "girar"), ("v", "vista"), ("[ ]", "rotar")];
+                    let mut k = vec![("←↑↓→", "cursor"), ("⏎", "elegir"), ("/", "escribir"), ("m", "chat"), ("f", "girar"), ("v", "vista"), ("< >", "cámara")];
                     if g.draw_offer == Some(!g.me) {
                         k.extend([("d", "aceptar tablas"), ("x", "rechazar")]);
                     } else if g.takeback_offer == Some(!g.me) {
@@ -206,13 +216,41 @@ impl App {
             },
             Tab::Config => vec![("↑↓", "mover"), ("← →", "cambiar"), ("Esc", "volver"), ("?", "teclas")],
             Tab::History => vec![("↑↓", "mover"), ("⏎", "analizar"), ("o", "ver en Lichess"), ("r", "actualizar"), ("Esc", "inicio"), ("?", "teclas")],
+            Tab::Analysis if self.puzzle().is_some_and(|r| !r.done) => {
+                if !self.entry.is_empty() {
+                    return vec![("⏎", "jugar"), ("Tab", "completar"), ("Esc", "borrar")];
+                }
+                let typed = self.entry_active();
+                vec![
+                    (if typed { "e4 Nf3" } else { "hjkl ⏎" }, "tu jugada"),
+                    (if typed { "^p" } else { "p" }, "pista"),
+                    (if typed { "^g" } else { "g" }, "ver solución"),
+                    (if typed { "^n" } else { "n" }, "otro reto"),
+                    ("← →", "repasar la partida"),
+                    (if typed { "^f" } else { "f" }, "girar"),
+                    ("Esc", "volver"),
+                    ("?", "teclas"),
+                ]
+            }
+            Tab::Analysis if self.puzzle().is_some() => {
+                let typed = self.entry_active();
+                vec![
+                    (if typed { "^n" } else { "n" }, "otro reto"),
+                    ("← →", "jugadas"),
+                    (if typed { "e4 Nf3" } else { "hjkl ⏎" }, "probar líneas"),
+                    (if typed { "^s" } else { "s" }, "motor"),
+                    (if typed { "^o" } else { "o" }, "en Lichess"),
+                    ("Esc", "volver"),
+                    ("?", "teclas"),
+                ]
+            }
             Tab::Analysis if self.entry_active() => {
                 if !self.entry.is_empty() {
                     return vec![("⏎", "jugar"), ("Tab", "completar"), ("Esc", "borrar")];
                 }
-                vec![("← →", "jugadas"), ("↑ ↓", "principio · final"), ("e4 Nf3", "jugar"), (":", "comandos"), ("^s", "motor"), ("^f", "girar"), ("^v", "vista"), ("^o", "Lichess"), ("Esc", "volver"), ("?", "teclas")]
+                vec![("← →", "jugadas"), ("↑ ↓", "principio · final"), ("e4 Nf3", "jugar"), (":", "comandos"), ("^s", "motor"), ("^f", "girar"), ("^v", "vista"), ("< > + -", "cámara"), ("^o", "Lichess"), ("Esc", "volver"), ("?", "teclas")]
             }
-            Tab::Analysis => vec![("← →", "jugadas"), ("hjkl ⏎", "mover pieza"), ("/", "escribir"), ("s", "motor"), ("r", "volver a la partida"), ("f", "girar"), ("v", "vista"), ("o", "Lichess"), ("Esc", "volver"), ("?", "teclas")],
+            Tab::Analysis => vec![("← →", "jugadas"), ("hjkl ⏎", "mover pieza"), ("/", "escribir"), ("s", "motor"), ("r", "volver a la partida"), ("f", "girar"), ("v", "vista"), ("< >", "cámara"), ("o", "Lichess"), ("Esc", "volver"), ("?", "teclas")],
         }
     }
 
@@ -257,6 +295,20 @@ impl App {
             Row::Friend => ("Retar a un amigo…".into(), String::new()),
             Row::History => ("Historial de partidas".into(), fg(soft(), if selected { "analizarlas  " } else { "" })),
             Row::Board => ("Tablero de análisis".into(), fg(soft(), if selected { "con Stockfish  " } else { "" })),
+            Row::Daily => {
+                let info = self.daily.as_ref().map(|v| {
+                    let rating = v["puzzle"]["rating"].as_i64().unwrap_or(0);
+                    let themes: Vec<String> = v["puzzle"]["themes"].as_array().map_or(vec![], |t| t.iter().filter_map(|x| x.as_str()).filter(|x| !matches!(*x, "short" | "long" | "veryLong" | "oneMove" | "middlegame" | "endgame" | "opening")).take(1).map(crate::puzzle::theme).collect());
+                    format!("{rating}{}", themes.first().map_or(String::new(), |t| format!(" · {t}")))
+                });
+                let right = match (self.daily_result(), info) {
+                    (Some(how), _) => fg(accent, &format!("{how}  ")),
+                    (None, Some(i)) => fg(soft(), &format!("{i}  ")),
+                    (None, None) => fg(soft(), if self.puzzle_loading { "…  " } else { "" }),
+                };
+                ("Reto del día".into(), right)
+            }
+            Row::Puzzle => ("Reto al azar".into(), fg(soft(), if selected { if self.puzzle_loading { "buscando…  " } else { "de Lichess  " } } else { "" })),
             Row::Game(i) => {
                 let Some(g) = self.playing.get(*i) else { return String::new() };
                 let rating = g.rating.map_or(String::new(), |r| format!(" {r}"));
@@ -372,7 +424,7 @@ impl App {
         let title = game_title(g);
         let edge = if g.my_turn() && g.view.is_none() { accent } else { gray() };
         let shown = g.shown().board().clone();
-        let slide = self.slide.filter(|_| g.view.is_none()).map(|(a, b, at)| (a, b, (at.elapsed().as_secs_f64() / crate::app::SLIDE.as_secs_f64()).min(1.0)));
+        let slide = self.anim().filter(|_| g.view.is_none());
         let wb = self.white_bottom();
         let (boxed, beside, style) = self.board_area(&shown, &marks, wb, slide, &title, edge, w, h);
         let g = self.game.as_ref().expect("open");
@@ -392,7 +444,9 @@ impl App {
     // The board in its frame, flat or 3D, as text or as an image: what it shows, what is marked, which side is at the
     // bottom, a piece sliding. Returns the frame's rows, whether the panel goes beside it, and how pieces are written.
     #[allow(clippy::too_many_arguments)]
-    fn board_area(&mut self, shown: &shakmaty::Board, marks: &Marks, wb: bool, slide: Option<(shakmaty::Square, shakmaty::Square, f64)>, title: &str, edge: Rgb, w: usize, h: usize) -> (Vec<String>, bool, Style) {
+    fn board_area(&mut self, shown: &shakmaty::Board, marks: &Marks, wb: bool, slide: Option<board::Anim>, title: &str, edge: Rgb, w: usize, h: usize) -> (Vec<String>, bool, Style) {
+        // as an image, a move goes in eight steps: each one is a picture to send
+        let slide = if self.images() { slide.map(|a| board::Anim { t: (a.t * 8.0).ceil() / 8.0, ..a }) } else { slide };
         let wanted = match self.cfg.get("pieces") {
             "símbolos" => Style::Symbol,
             "letras" => Style::Letter,
@@ -422,8 +476,10 @@ impl App {
                 for (x, y, c) in view3d::labels(&proj, pw, ph, iw, ih) {
                     rows[y][x] = fg(soft(), &c.to_string());
                 }
-                let key = image_key(&("3d", shown.to_string(), format!("{marks:?}"), self.cfg.get("board"), accent, (self.cam.yaw * 10.0).round() as i64, (self.cam.pitch * 10.0).round() as i64, slide.map(|s| (s.0, s.1, (s.2 * 50.0).round() as i64)), pw, ph, iw, ih));
-                show_image(&mut self.img, &mut self.out, &mut self.img_used, key, || view3d::draw_image(&scene, &proj, pw, ph).upscale(scale, full.0, full.1), 3, 2 + self.board_x0, iw, ih);
+                let key = image_key(&("3d", shown.to_string(), format!("{marks:?}"), self.cfg.get("board"), accent, (self.cam.yaw * 10.0).round() as i64, (self.cam.pitch * 10.0).round() as i64, slide.map(|a| a.key()), pw, ph, iw, ih));
+                let mut images = (self.img, self.img_seq, self.img_pending.take());
+                show_image(&mut images, &mut self.out, &mut self.img_used, key, || view3d::draw_image(&scene, &proj, pw, ph).upscale(scale, full.0, full.1), 3, 2 + self.board_x0, iw, ih);
+                (self.img, self.img_seq, self.img_pending) = images;
                 self.hits.board3d = Some((1 + self.board_x0, 2, proj, pw as f64 / iw as f64, ph as f64 / ih as f64));
                 rows.into_iter().map(|r| r.concat()).collect()
             } else {
@@ -464,9 +520,11 @@ impl App {
             if let Some((cw, ch)) = image {
                 let (bw_px, bh_px) = ((8.0 * sw as f64 * cw) as usize, (8.0 * sh as f64 * ch) as usize);
                 let theme = board::theme(self.cfg.get("board"));
-                let key = image_key(&("flat", shown.to_string(), format!("{marks:?}"), wb, self.cfg.get("board"), accent, sw, sh, slide.map(|s| (s.0, s.1, (s.2 * 50.0).round() as i64)), (lpad, tpad, bw_px, bh_px)));
+                let key = image_key(&("flat", shown.to_string(), format!("{marks:?}"), wb, self.cfg.get("board"), accent, sw, sh, slide.map(|a| a.key()), (lpad, tpad, bw_px, bh_px)));
                 let col = 2 + self.board_x0 + lpad + if coords { 2 } else { 0 };
-                show_image(&mut self.img, &mut self.out, &mut self.img_used, key, || crate::image::board(shown, wb, marks, &theme, accent, bw_px, bh_px, slide), 3 + tpad, col, 8 * sw, 8 * sh);
+                let mut images = (self.img, self.img_seq, self.img_pending.take());
+                show_image(&mut images, &mut self.out, &mut self.img_used, key, || crate::image::board(shown, wb, marks, &theme, accent, bw_px, bh_px, slide), 3 + tpad, col, 8 * sw, 8 * sh);
+                (self.img, self.img_seq, self.img_pending) = images;
             }
             (frame(&title, txt(), &inner, frame_w, edge), beside, style)
         }
@@ -601,7 +659,8 @@ impl App {
             const ROWS: usize = 4;
             let said = chat_lines(&self.chat, inner.saturating_sub(1), accent);
             let key = if self.input() == "cursor" { "m" } else { "^e" };
-            talk.push(fg(gray(), &format!("─ chat · {key} escribir {}", "─".repeat(inner.saturating_sub(18)))));
+            let label = format!("─ chat · {key} escribir ");
+            talk.push(fg(gray(), &format!("{label}{}", "─".repeat(inner.saturating_sub(width(&label))))));
             let mut lines: Vec<String> = said.iter().skip(said.len().saturating_sub(ROWS)).map(|l| format!(" {l}")).collect();
             if lines.is_empty() {
                 lines.push(fg(soft(), "   nadie escribió todavía"));
@@ -685,15 +744,18 @@ impl App {
             sources,
             targets: if !typed_targets.is_empty() { typed_targets } else { self.analysis_targets() },
             last: a.last_move(),
-            // the engine's best move, in the premove's blue
-            premove: a.lines.first().and_then(|l| l.first),
+            // the engine's best move, in the premove's blue; on a puzzle, the hint once it shows the move
+            premove: match &a.puzzle {
+                Some(r) if !r.done => (r.hint >= 2).then(|| r.hint_squares(&pos)).flatten(),
+                _ => a.lines.first().filter(|_| a.engine_on).and_then(|l| l.first),
+            },
             check: pos.is_check().then(|| pos.board().king_of(pos.turn())).flatten(),
         };
-        let share = a.lines.first().map_or(0.5, |l| l.score.white_share());
+        let share = a.lines.first().filter(|_| a.engine_on).map_or(0.5, |l| l.score.white_share());
         let wb = a.white_bottom;
-        let title = format!("Análisis · {}", a.title);
+        let title = if a.puzzle.is_some() { a.title.clone() } else { format!("Análisis · {}", a.title) };
         let shown = pos.board().clone();
-        let slide = self.slide.map(|(x, y, at)| (x, y, (at.elapsed().as_secs_f64() / crate::app::SLIDE.as_secs_f64()).min(1.0)));
+        let slide = self.anim();
         // the evaluation bar, left of the board
         self.board_x0 = 3;
         let (boxed, beside, style) = self.board_area(&shown, &marks, wb, slide, &title, accent, w.saturating_sub(3), h);
@@ -745,9 +807,14 @@ impl App {
         };
         // the evaluation keeps its height whether it is there yet, thinking or off
         let big = h >= 26 && inner >= 24;
-        let mut eval: Vec<String> = if !a.engine_on {
+        if let Some(r) = &a.puzzle {
+            out.extend(self.puzzle_block(r, a, inner));
+        }
+        let mut eval: Vec<String> = if a.puzzle.as_ref().is_some_and(|r| !r.done) {
+            vec![fg(soft(), " motor apagado hasta resolverlo")]
+        } else if !a.engine_on {
             vec![fg(soft(), " motor apagado · ^s lo enciende")]
-        } else if big && score.is_some() {
+        } else if big && score.is_some() && a.puzzle.is_none() {
             let mut rows: Vec<String> = big_digits(&text).iter().map(|d| format!("  {}", fg(tone, d))).collect();
             rows.push(fg(soft(), &format!("  {} · profundidad {}", cut(&a.source, inner.saturating_sub(20)), a.depth)));
             rows
@@ -756,10 +823,10 @@ impl App {
         } else {
             vec![fg(soft(), &format!(" {} pensando… {}", spinner_now(), cut(&a.source, inner.saturating_sub(14))))]
         };
-        eval.resize(if big { 4 } else { 1 }, String::new());
+        eval.resize(if big && a.puzzle.is_none() { 4 } else { 1 }, String::new());
         out.extend(eval);
-        // the engine's lines: always three rows
-        for i in 0..3 {
+        // the engine's lines: always three rows (one on a puzzle)
+        for i in 0..if a.puzzle.is_some() { 1 } else { 3 } {
             out.push(match a.lines.get(i).filter(|_| a.engine_on) {
                 Some(l) => {
                     let moves: Vec<String> = l.sans.iter().map(|s| game::show(s, n)).collect();
@@ -772,7 +839,7 @@ impl App {
         let mut tail: Vec<String> = vec![];
         // a row kept for "your line", there or not
         let key = if self.input() == "cursor" { "r" } else { ":volver" };
-        tail.push(if a.exploring() { fg(accent, &format!(" tu línea · {key} vuelve a la partida")) } else { String::new() });
+        tail.push(if a.exploring() && a.puzzle.is_none() { fg(accent, &format!(" tu línea · {key} vuelve a la partida")) } else { String::new() });
         if !self.entry_active() {
             tail.extend([fg(gray(), &format!("─ jugada {}", "─".repeat(inner.saturating_sub(9)))), fg(soft(), "   / escribe una jugada"), String::new()]);
         }
@@ -781,7 +848,12 @@ impl App {
             tail.push(fg(gray(), &format!("─ jugada {}", "─".repeat(inner.saturating_sub(10)))));
             tail.push(format!(" {}› {}{}\x1b[7m \x1b[27m{}{}{RESET}", fgc(accent), fgc(strong()), cut(&self.entry, inner.saturating_sub(8)), fgc(soft()), ghost));
             let moves = self.entry_moves();
-            let hint = if self.entry.is_empty() { "escribe una jugada para cualquier lado, o :fen …".to_string() } else { moves.iter().take(10).map(|(_, s)| game::show(s, n)).collect::<Vec<_>>().join(" ") };
+            let empty = match &a.puzzle {
+                Some(r) if !r.done => "tu jugada · :pista · :solución · :otro",
+                Some(_) => "prueba líneas · :otro reto · :hoy",
+                None => "escribe una jugada para cualquier lado, o :fen …",
+            };
+            let hint = if self.entry.is_empty() { empty.to_string() } else { moves.iter().take(10).map(|(_, s)| game::show(s, n)).collect::<Vec<_>>().join(" ") };
             tail.push(fg(soft(), &format!("   {}", cut(&hint, inner.saturating_sub(4)))));
         }
         let room = h.saturating_sub(2 + out.len() + tail.len());
@@ -791,8 +863,59 @@ impl App {
             out.push(String::new());
         }
         out.extend(tail);
-        let title = format!("Jugada {} de {}", a.ply, a.moves.len());
+        let title = match &a.puzzle {
+            Some(r) if !r.done => {
+                let (all, done) = r.progress();
+                format!("Jugada {} de {}", (done + 1).min(all), all)
+            }
+            _ => format!("Jugada {} de {}", a.ply, a.moves.len()),
+        };
         pane(&title, txt(), &out, w, h, gray())
+    }
+
+    // What a puzzle says, always seven rows: how it is going, your moves so far, how hard, its themes, its game.
+    fn puzzle_block(&self, r: &crate::puzzle::Run, a: &crate::analysis::Analysis, inner: usize) -> Vec<String> {
+        let accent = self.accent();
+        let side = if r.color == shakmaty::Color::White { "blancas" } else { "negras" };
+        let status = if r.done {
+            match r.result() {
+                "resuelto" => fg(accent, &bold(" Resuelto")),
+                "visto" => fg(txt(), &bold(" Esta era la solución")),
+                _ => fg(accent, &bold(" Resuelto con ayuda")),
+            }
+        } else if r.next.is_some_and(|(_, n)| n == crate::puzzle::Next::Undo) {
+            fg(ui::RED, &bold(" No es esa · prueba otra"))
+        } else if r.next.is_some() || a.current().turn() != r.color {
+            fg(soft(), &format!(" {} responde…", spinner_now()))
+        } else if r.step == 0 {
+            fg(strong(), &bold(&format!(" Juegas con {side}: la mejor jugada")))
+        } else {
+            fg(strong(), &bold(" Bien · ¿y ahora?"))
+        };
+        let (all, done) = r.progress();
+        let dots: String = (0..all).map(|i| if i < done { "●" } else { "○" }).collect::<Vec<_>>().join(" ");
+        let mut extra = vec![];
+        if r.mistakes > 0 {
+            extra.push(format!("{} {}", r.mistakes, if r.mistakes == 1 { "error" } else { "errores" }));
+        }
+        if r.hints > 0 {
+            extra.push(format!("{} {}", r.hints, if r.hints == 1 { "pista" } else { "pistas" }));
+        }
+        let extra = if extra.is_empty() { String::new() } else { format!("  {}", extra.join(" · ")) };
+        let plays = r.p.plays.to_string().as_bytes().rchunks(3).rev().map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(".");
+        let themes: Vec<String> = r.p.themes.iter().map(|t| crate::puzzle::theme(t)).collect();
+        let mut theme_rows = wrap(&themes.join(" · "), inner.saturating_sub(2));
+        theme_rows.truncate(2);
+        theme_rows.resize(2, String::new());
+        let mut rows = vec![
+            status,
+            format!(" {}{}", fg(accent, &dots), fg(soft(), &extra)),
+            fg(txt(), &format!(" Dificultad {} · {} intentos", r.p.rating, plays)),
+        ];
+        rows.extend(theme_rows.iter().map(|t| fg(soft(), &format!(" {t}"))));
+        rows.push(fg(soft(), &format!(" {}", cut(&format!("{} · {}", r.p.players, r.p.speed), inner.saturating_sub(1)))));
+        rows.push(String::new());
+        rows
     }
 
     // ── Config ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -895,21 +1018,22 @@ fn image_key(what: &impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-// Puts the board's image on screen when what it shows changed: the new one under a fresh id first, then the old one
-// goes, so it never blinks.
+// Sends a new picture of the board when what it shows changed; it is shown on the next frame (see render).
 #[allow(clippy::too_many_arguments)]
-fn show_image(img: &mut Option<(u64, u32)>, out: &mut Vec<String>, used: &mut bool, key: u64, draw: impl FnOnce() -> crate::image::Img, row: usize, col: usize, cols: usize, rows: usize) {
+fn show_image(state: &mut (Option<(u64, u32)>, u32, Option<crate::image::Pending>), out: &mut Vec<String>, used: &mut bool, key: u64, draw: impl FnOnce() -> crate::image::Img, row: usize, col: usize, cols: usize, rows: usize) {
     *used = true;
-    if img.map(|i| i.0) == Some(key) {
+    let (shown, seq, pending) = state;
+    if pending.map(|p| p.key).or(shown.map(|s| s.0)) == Some(key) {
         return;
     }
     let png = draw().png();
-    let id = if img.map(|i| i.1) == Some(1) { 2 } else { 1 };
-    out.push(crate::image::place(&png, row, col, cols, rows, id));
-    if let Some((_, old)) = *img {
-        out.push(crate::image::delete(old));
+    *seq = seq.wrapping_add(1);
+    let id = 1 + *seq % 1000;
+    out.push(crate::image::transmit(&png, id));
+    if let Some(old) = pending.take() {
+        out.push(crate::image::delete(old.id)); // overtaken before it was shown
     }
-    *img = Some((key, id));
+    *pending = Some(crate::image::Pending { key, id, row, col, cols, rows });
 }
 
 fn spinner_now() -> char {
@@ -1017,7 +1141,7 @@ fn help_lines() -> Vec<String> {
     let k = |key: &str, what: &str| format!("{}{}", fit(&format!("  {key}"), 16), what);
     vec![
         bold("Siempre"),
-        k("1–5 · Tab", "pestañas: Inicio, Partida, Historial, Análisis, Config"),
+        k("1–6 · Tab", "pestañas: Inicio, Partida, Historial, Análisis o Reto, Config"),
         k("?", "estas teclas"),
         k("q · Ctrl C", "salir"),
         k("Cmd Shift R", "reiniciar jaque, de vuelta en esta pestaña"),
@@ -1025,7 +1149,7 @@ fn help_lines() -> Vec<String> {
         bold("Inicio"),
         k("↑ ↓ ⏎", "elegir: buscar rival, jugar, abrir, aceptar"),
         k("← →", "cambiar un valor, o de columna"),
-        k("x · r · n", "rechazar un reto · actualizar · otra igual"),
+        k("x · r · n", "rechazar un desafío · actualizar · otra igual"),
         String::new(),
         bold("Partida, con notación (Config → Entrada)"),
         k("e4 Nf3 O-O", "escribe la jugada y ⏎; Tab completa"),
@@ -1053,9 +1177,19 @@ fn help_lines() -> Vec<String> {
         k(":fen …", "analizar una posición"),
         k("a · ^y", "al terminar una partida: analizarla"),
         String::new(),
+        bold("Retos (ejercicios de Lichess)"),
+        k("Inicio → Entrenar", "el reto del día, o uno al azar"),
+        k("e4 · clic", "tu jugada: si no es, se deshace y pruebas otra"),
+        k("^p · p", "pista: la pieza, y otra vez la jugada"),
+        k("^g · g", "ver la solución"),
+        k("^n · n", "otro reto al azar (:otro · :hoy el del día)"),
+        k("← →", "repasar la partida de donde salió"),
+        String::new(),
         bold("Vista 3D"),
-        k("[ ]", "girar el tablero"),
-        k("{ }", "inclinarlo"),
+        k("arrastrar", "con el mouse: girar e inclinar la cámara"),
+        k("< >", "vistas: detrás, esquina, lateral, a ras, desde arriba"),
+        k("+ - · =", "acercar, alejar · volver a la vista normal"),
+        k("[ ] · { }", "girar de a 15° · inclinar"),
     ]
 }
 
@@ -1131,6 +1265,21 @@ mod tests {
                 exact(&mut a, w, h);
             }
         }
+        // a puzzle, being solved and solved
+        a.daily = Some(crate::puzzle::tests::daily());
+        a.tab = Tab::Home;
+        exact(&mut a, 110, 30);
+        a.open_puzzle(&crate::puzzle::tests::daily(), true);
+        for view in ["plana", "3d"] {
+            a.cfg.set_raw("view", view);
+            for (w, h) in SIZES {
+                exact(&mut a, w, h);
+            }
+        }
+        a.analysis.as_mut().unwrap().puzzle.as_mut().unwrap().done = true;
+        for (w, h) in SIZES {
+            exact(&mut a, w, h);
+        }
         a.cfg.set_raw("view", "plana");
         a.tab = Tab::Game;
         a.selected = Some(shakmaty::Square::E1);
@@ -1141,6 +1290,36 @@ mod tests {
         for (w, h) in SIZES {
             exact(&mut a, w, h);
         }
+    }
+
+    #[test]
+    fn a_new_board_image_never_leaves_a_gap_or_a_ghost() {
+        let mut a = app();
+        a.api = Some(crate::lichess::Api::new("x"));
+        a.game = Some(crate::game::sample("e2e4 e7e5", "started"));
+        a.tab = Tab::Game;
+        a.cfg.set_raw("graphics", "imagen");
+        a.cfg.set_raw("view", "3d");
+        a.cell_px = Some((8.0, 16.0));
+        let frame = |a: &mut App| {
+            a.render(120, 40);
+            a.out.drain(..).collect::<Vec<String>>()
+        };
+        let has = |f: &[String], s: &str| f.iter().any(|o| o.contains(s));
+        // first sent, not shown; shown on the next frame
+        let f1 = frame(&mut a);
+        assert!(has(&f1, "a=t,") && !has(&f1, "a=p,"));
+        let f2 = frame(&mut a);
+        assert!(has(&f2, "a=p,i=2") && !has(&f2, "a=d"));
+        // the board changes: sent first, and the old one stays until the new one is shown in its place
+        a.selected = Some(shakmaty::Square::G1);
+        let f3 = frame(&mut a);
+        assert!(has(&f3, "a=t,f=100,i=3") && !has(&f3, "a=d"), "the old one still shows");
+        let f4 = frame(&mut a);
+        let (shown, gone) = (f4.iter().position(|o| o.contains("a=p,i=3")), f4.iter().position(|o| o.contains("a=d,d=I,i=2")));
+        assert!(shown.is_some() && gone.is_some() && shown < gone, "the new one in, then the old one out, in the same frame: {f4:?}");
+        // nothing changes: nothing is sent
+        assert!(!has(&frame(&mut a), "_G"));
     }
 
     #[test]
@@ -1210,6 +1389,23 @@ mod dump {
         a.analysis = Some(an);
         a.tab = Tab::Analysis;
         save(&mut a, "analysis", 130, 44);
+        let keep = a.analysis.take();
+        a.daily = Some(crate::puzzle::tests::daily());
+        a.solved = vec![("fbwGb".into(), 1392, "resuelto"), ("WKgLD".into(), 2152, "con ayuda")];
+        a.tab = Tab::Home;
+        a.sel = [21, 1];
+        save(&mut a, "home-puzzles", 110, 34);
+        a.open_puzzle(&crate::puzzle::tests::daily(), true);
+        {
+            let an = a.analysis.as_mut().unwrap();
+            an.go(an.moves.len());
+            let r = an.puzzle.as_mut().unwrap();
+            r.next = None;
+            r.mistakes = 1;
+        }
+        save(&mut a, "puzzle", 130, 44);
+        a.analysis = keep;
+        a.tab = Tab::Analysis;
         a.cfg.set_raw("view", "3d");
         a.entry = "Bx".into();
         save(&mut a, "game-3d", 130, 44);
@@ -1230,8 +1426,9 @@ mod dump {
         a.cell_px = Some((10.0, 20.0));
         a.entry = "N".into();
         a.cam.yaw = 0.0;
-        for (name, view) in [("image-flat", "plana"), ("image-3d", "3d")] {
+        for (name, view, pitch, yaw, zoom) in [("image-flat", "plana", 52.0, 0.0, 1.0), ("image-3d", "3d", 52.0, 0.0, 1.0), ("image-3d-low", "3d", 22.0, 0.0, 1.25), ("image-3d-top", "3d", 86.0, 0.0, 0.95), ("image-3d-side", "3d", 32.0, 90.0, 1.1)] {
             a.cfg.set_raw("view", view);
+            a.cam = crate::view3d::Camera { yaw, pitch, zoom };
             a.img = None;
             a.out.clear();
             a.render(150, 50);
@@ -1239,6 +1436,25 @@ mod dump {
             use base64::Engine;
             std::fs::write(format!("{dir}/{name}.png"), base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
         }
+        // a capture half way, flat and in 3D
+        a.game = Some(crate::game::sample("e2e4 d7d5 e4d5", "started"));
+        a.entry.clear();
+        a.selected = None;
+        a.tab = Tab::Game;
+        let g = a.game.as_ref().unwrap();
+        let m = g.last_motion().unwrap();
+        for (name, view) in [("anim-flat", "plana"), ("anim-3d", "3d")] {
+            a.cfg.set_raw("view", view);
+            a.cam = crate::view3d::Camera { yaw: 0.0, pitch: 45.0, zoom: 1.0 };
+            a.slide = Some((m, std::time::Instant::now() - std::time::Duration::from_millis(150)));
+            a.img = None;
+            a.out.clear();
+            a.render(150, 50);
+            let b64: String = a.out.iter().filter(|o| o.contains("a=T")).flat_map(|o| o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string()))).collect();
+            use base64::Engine;
+            std::fs::write(format!("{dir}/{name}.png"), base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
+        }
+        a.slide = None;
         a.cell_px = None;
         a.cfg.set_raw("graphics", "auto");
         a.cfg.set_raw("view", "plana");

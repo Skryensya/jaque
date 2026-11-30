@@ -7,6 +7,7 @@ mod app; //     the state, keys, mouse, what happens on each message
 mod render; //  the whole screen as one string
 mod board; //   the board: drawn pieces, symbols or letters
 mod pieces; //  the pieces as shapes, rasterized at any size
+mod puzzle; //  Lichess's puzzles: the one of the day and random ones, solved on the analysis board
 mod image; //   the board as a real image, through the kitty graphics protocol
 mod view3d; //  the board in 3D: a camera that turns around it
 mod game; //    one game: moves, positions, clocks, how it ended
@@ -34,7 +35,7 @@ impl Screen {
     fn enter() -> std::io::Result<Screen> {
         terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
-        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[?1000h\x1b[?1006h\x1b[?1004h\x1b[>1u")?;
+        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[>1u")?;
         out.flush()?;
         Ok(Screen)
     }
@@ -44,7 +45,7 @@ impl Drop for Screen {
         let mut out = std::io::stdout();
         let _ = out.write_all(image::CLEAR.as_bytes());
         let _ = out.write_all(b"\x1b[<u");
-        let _ = out.write_all(b"\x1b[?1004l\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?25h\x1b[?1049l\x1b]2;\x07");
+        let _ = out.write_all(b"\x1b[?1004l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?25h\x1b[?1049l\x1b]2;\x07");
         let _ = out.flush();
         let _ = terminal::disable_raw_mode();
     }

@@ -183,6 +183,13 @@ impl Game {
         let sq = |s: &str| Square::from_ascii(s.as_bytes()).ok();
         Some((sq(uci.get(0..2)?)?, sq(uci.get(2..4)?)?))
     }
+    // The last move Lichess confirmed, to show it moving.
+    pub fn last_motion(&self) -> Option<crate::board::Motion> {
+        let n = self.moves.len();
+        let before = self.positions.get(n.checked_sub(1)?)?;
+        crate::board::Motion::of(before, &parse_uci(before, &self.moves[n - 1])?)
+    }
+
     pub fn finished(&self) -> bool {
         !matches!(self.status.as_str(), "created" | "started")
     }

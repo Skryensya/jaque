@@ -186,6 +186,12 @@ pub fn cloud_eval(fen: &str) -> Result<(u32, Vec<(Option<i64>, Option<i64>, Vec<
     Ok((v["depth"].as_u64().unwrap_or(0) as u32, lines))
 }
 
+// A public answer, asked without the token (puzzles: the token has no puzzle scope, and needs none).
+pub fn public(path: &str) -> Result<Value, ApiError> {
+    let r = ureq::get(&format!("{}{path}", base())).set("User-Agent", concat!("jaque/", env!("CARGO_PKG_VERSION"))).timeout(Duration::from_secs(15)).call().map_err(explain)?;
+    r.into_json().map_err(|e| ApiError { code: 0, message: e.to_string() })
+}
+
 // The pieces of Lichess's JSON that jaque shows.
 pub fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or("").to_string()

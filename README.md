@@ -42,10 +42,11 @@ La primera vez, `⏎` abre Lichess en el navegador, das permiso a jaque y vuelve
 - **Chat**: los últimos mensajes se ven en el panel; `^e` (o `m` con cursor) abre el chat con su historial, y `:chat hola` escribe sin abrirlo.
 - **Historial** (pestaña 3): tus partidas con el rival, el resultado, los puntos ganados o perdidos, la apertura, el reloj y la fecha. `⏎` abre una en el análisis y `o` la abre en Lichess.
 - **Tablero de análisis**: recorres la partida con `← →`, juegas tus propias variantes (con clic, cursor o notación) y `r` o `:volver` regresan a la partida. Muestra una barra de evaluación, la cifra en grande, las tres mejores líneas y la mejor jugada en azul. La evaluación viene de Stockfish en tu equipo (`brew install stockfish`) o, si no lo tienes, de la nube de Lichess. `:fen …` analiza cualquier posición. Una partida en curso no se puede analizar: se abre al terminar (`a` o `^y`).
+- **Retos**: el ejercicio del día de Lichess y otros al azar, desde *Entrenar* en Inicio. Juegas tus jugadas y el rival responde solo. Si te equivocas, la jugada se deshace y pruebas otra; cualquier mate vale. `^p` da una pista (primero la pieza y luego la jugada), `^g` muestra la solución y `^n` trae otro reto. El motor se enciende cuando terminas y `← →` repasan la partida de donde salió. Inicio muestra cómo te fue con los retos de hoy.
 - **Avisos**: si la ventana no está al frente, una notificación de macOS te avisa cuando te toca, cuando empieza o termina una partida y cuando alguien te reta. El título de la ventana dice «te toca».
 - **Config**: la entrada, la notación, la vista, el estilo de las piezas, los colores del tablero, el tamaño, las coordenadas, los relojes, el modo claro u oscuro, el color de acento y los bordes.
 
-`?` muestra todas las teclas. `1`–`5` cambian de pestaña. `Cmd Shift R` (en Ghostty y kitty) reinicia jaque, por ejemplo para cargar una versión nueva, y vuelve a la misma pestaña: la partida abierta, el análisis en la misma jugada o el historial en la misma partida.
+`?` muestra todas las teclas. `1`–`6` cambian de pestaña. `Cmd Shift R` (en Ghostty y kitty) reinicia jaque, por ejemplo para cargar una versión nueva, y vuelve a la misma pestaña: la partida abierta, el análisis en la misma jugada o el historial en la misma partida.
 
 ## Dónde está cada cosa
 
@@ -58,6 +59,7 @@ src/
 ├── pieces.rs   las piezas en pixel art (8×8 y 16×16), ampliadas en bloques
 ├── image.rs    el tablero como imagen (PNG por el protocolo de kitty), en Ghostty, kitty y WezTerm
 ├── analysis.rs el tablero de análisis: la línea de jugadas, tus variantes, la evaluación
+├── puzzle.rs   los retos de Lichess: el del día y al azar, resueltos en el tablero de análisis
 ├── engine.rs   Stockfish en tu equipo, por UCI
 ├── view3d.rs   el tablero en 3D: una cámara que gira a su alrededor, en color o en ASCII
 ├── game.rs     una partida: jugadas, posiciones, relojes, cómo terminó

@@ -67,6 +67,8 @@ pub enum Row {
     Friend,
     Board,
     History,
+    Daily,
+    Puzzle,
     Game(usize),
     Challenge(usize),
     Info(String),
@@ -199,16 +201,23 @@ pub struct App {
     history_wanted: bool, // asked for before the account was known (after a restart)
     hist_done: bool,
     pub analysis: Option<Analysis>,
+    pub daily: Option<Value>,                        // today's puzzle, as Lichess gave it
+    pub solved: Vec<(String, i64, &'static str)>,    // the puzzles of this session: id, rating, how it went
+    pub puzzle_loading: bool,
     engine: Option<Engine>,
     engine_tried: bool,
     from_tab: Tab,
     pub board_x0: usize, // where the board starts across, when something goes left of it (the evaluation bar)
     pub cam: Camera,
     cam_target: Camera,
-    pub slide: Option<(Square, Square, Instant)>,
+    cam_view: usize,                         // which of the views below the camera went to last
+    drag: Option<(usize, usize, Camera, bool)>, // a press on the 3D board: where, the camera then, whether it moved
+    pub slide: Option<(board::Motion, Instant)>,
     pub cell_px: Option<(f64, f64)>, // a cell's size in pixels, when the terminal says
     pub img: Option<(u64, u32)>,     // the board image on screen: what it shows, and its id
     pub img_used: bool,              // whether this frame drew it
+    pub img_seq: u32,                // how many images have been sent, for fresh ids
+    pub img_pending: Option<crate::image::Pending>, // sent, to be shown on the next frame
     // over everything
     pub field: Option<Field>,
     pub modal: Option<Modal>,
@@ -225,7 +234,7 @@ pub struct App {
 }
 
 const NOTE_LASTS: Duration = Duration::from_secs(5);
-pub const SLIDE: Duration = Duration::from_millis(320);
+pub const SLIDE: Duration = Duration::from_millis(300);
 
 // What can be typed after ":" in a game, with what it does.
 pub const COMMANDS: [(&str, &str); 15] = [
@@ -244,6 +253,16 @@ pub const COMMANDS: [(&str, &str); 15] = [
     ("inicio", "volver a Inicio"),
     ("teclas", "todas las teclas"),
     ("salir", "salir de jaque"),
+];
+
+// The views the camera goes through with < and >: a name, the turn from your side, the height, how close.
+pub const CAMERA_VIEWS: [(&str, f64, f64, f64); 6] = [
+    ("detrás", 0.0, 52.0, 1.0),
+    ("esquina", 45.0, 40.0, 1.05),
+    ("lateral", 90.0, 32.0, 1.1),
+    ("a ras del tablero", 0.0, 22.0, 1.15),
+    ("desde arriba", 0.0, 86.0, 0.95),
+    ("esquina opuesta", -45.0, 40.0, 1.05),
 ];
 
 #[derive(Clone, Copy)]
@@ -265,6 +284,9 @@ enum Act {
     Analyse,
     Rotate(f64),
     Tilt(f64),
+    Zoom(f64),
+    CamView(i64), // the next (1) or previous (-1) of the camera's views
+    CamReset,
 }
 
 impl App {
@@ -311,16 +333,23 @@ impl App {
             history_wanted: false,
             hist_done: false,
             analysis: None,
+            daily: None,
+            solved: vec![],
+            puzzle_loading: false,
             engine: None,
             engine_tried: false,
             from_tab: Tab::Home,
             board_x0: 0,
-            cam: Camera { yaw: 0.0, pitch: 52.0 },
-            cam_target: Camera { yaw: 0.0, pitch: 52.0 },
+            cam: Camera { yaw: 0.0, pitch: 52.0, zoom: 1.0 },
+            cam_target: Camera { yaw: 0.0, pitch: 52.0, zoom: 1.0 },
+            cam_view: 0,
+            drag: None,
             slide: None,
             cell_px: None,
             img: None,
             img_used: false,
+            img_seq: 0,
+            img_pending: None,
             field: None,
             modal: None,
             help: false,
@@ -336,8 +365,16 @@ impl App {
         };
         app.cam.pitch = pitch;
         app.cam_target.pitch = pitch;
+        let zoom = app.cfg.get_raw("zoom").and_then(|v| v.parse().ok()).unwrap_or(1.0f64).clamp(0.7, 2.0);
+        app.cam.zoom = zoom;
+        app.cam_target.zoom = zoom;
         app.apply_look();
         app
+    }
+
+    // The move being shown, part of the way through.
+    pub fn anim(&self) -> Option<board::Anim> {
+        self.slide.map(|(m, at)| board::Anim { m, t: (at.elapsed().as_secs_f64() / SLIDE.as_secs_f64()).min(1.0) })
     }
 
     pub fn notation(&self) -> Notation {
@@ -427,6 +464,7 @@ impl App {
             },
         );
         self.refresh_playing();
+        self.load_daily(false);
         // the account's events: games starting and ending, challenges; reconnects on its own
         let (Some(api), alive, tx) = (self.api.clone(), self.session.clone(), self.tx.clone()) else { return };
         std::thread::spawn(move || {
@@ -574,16 +612,20 @@ impl App {
             dirty = true;
         }
         // the camera eases towards where it was sent, the last move slides
-        let (dy, dp) = (self.cam_target.yaw - self.cam.yaw, self.cam_target.pitch - self.cam.pitch);
-        if dy.abs() > 0.2 || dp.abs() > 0.2 {
+        let (dy, dp, dz) = (self.cam_target.yaw - self.cam.yaw, self.cam_target.pitch - self.cam.pitch, self.cam_target.zoom - self.cam.zoom);
+        if dy.abs() > 0.2 || dp.abs() > 0.2 || dz.abs() > 0.004 {
             self.cam.yaw += dy * 0.3;
             self.cam.pitch += dp * 0.3;
+            self.cam.zoom += dz * 0.3;
             dirty = true;
         } else if self.cam != self.cam_target {
             self.cam = self.cam_target;
             dirty = true;
         }
-        if let Some((_, _, at)) = self.slide {
+        if self.img_pending.is_some() {
+            dirty = true; // so the picture just sent gets shown
+        }
+        if let Some((_, at)) = self.slide {
             if at.elapsed() > SLIDE {
                 self.slide = None;
             }
@@ -593,6 +635,9 @@ impl App {
             if self.tab == Tab::Game && (g.clock_running(Color::White) || g.clock_running(Color::Black) || g.gone.is_some()) {
                 dirty = true;
             }
+        }
+        if self.puzzle_tick() {
+            dirty = true;
         }
         if self.tab == Tab::Analysis && self.analysis.as_ref().is_some_and(|a| a.due.is_some_and(|d| Instant::now() >= d)) {
             self.evaluate();
@@ -760,8 +805,8 @@ impl App {
                 let (was_mine, was_over) = (g.my_turn(), g.finished());
                 let new = g.apply_state(v);
                 if new > 0 {
-                    if let Some((from, to)) = g.last_move() {
-                        self.slide = Some((from, to, Instant::now()));
+                    if let Some(m) = g.last_motion() {
+                        self.slide = Some((m, Instant::now()));
                     }
                 }
                 let opponent = g.opponent().name.clone();
@@ -1057,13 +1102,12 @@ impl App {
 
     fn make_move(&mut self, m: Move) {
         let Some(g) = &mut self.game else { return };
+        let motion = board::Motion::of(g.live(), &m);
         let uci = g.play(&m);
         let id = g.id.clone();
         self.selected = None;
         self.cursor = App::dest(&m);
-        if let Some(from) = m.from() {
-            self.slide = Some((from, m.to(), Instant::now()));
-        }
+        self.slide = motion.map(|mo| (mo, Instant::now()));
         let sent = uci.clone();
         self.bg(
             move |api| api.post(&format!("/api/board/game/{id}/move/{sent}"), &[]),
@@ -1250,6 +1294,40 @@ impl App {
 
     // What a command does, from a key, a Ctrl key or a :command.
     fn act(&mut self, a: Act) {
+        // the camera works wherever there is a board
+        match a {
+            Act::Rotate(d) => {
+                if !self.three_d() {
+                    self.cfg.set_raw("view", "3d");
+                }
+                self.cam_target.yaw += d;
+                return;
+            }
+            Act::Tilt(d) => {
+                if !self.three_d() {
+                    self.cfg.set_raw("view", "3d");
+                }
+                self.cam_target.pitch = (self.cam_target.pitch + d).clamp(20.0, 88.0);
+                self.cfg.set_raw("pitch", &format!("{:.0}", self.cam_target.pitch));
+                return;
+            }
+            Act::Zoom(f) => {
+                self.cam_target.zoom = (self.cam_target.zoom * f).clamp(0.7, 2.0);
+                self.cfg.set_raw("zoom", &format!("{:.2}", self.cam_target.zoom));
+                return;
+            }
+            Act::CamView(d) => return self.camera_view(d),
+            Act::CamReset => {
+                self.cam_view = 0;
+                return self.camera_view(0);
+            }
+            Act::View => {
+                self.cfg.step("view", 1);
+                self.say(if self.three_d() { "Vista 3D · arrastra para girar, < > cámaras, + - zoom" } else { "Vista plana" });
+                return;
+            }
+            _ => {}
+        }
         let Some(g) = &self.game else {
             match a {
                 Act::Home => self.tab = Tab::Home,
@@ -1299,23 +1377,6 @@ impl App {
                 self.flip = !self.flip;
                 self.cam_target.yaw += 180.0;
             }
-            Act::View => {
-                self.cfg.step("view", 1);
-                self.say(if self.three_d() { "Vista 3D · [ ] giran, { } inclinan" } else { "Vista plana" });
-            }
-            Act::Rotate(d) => {
-                if !self.three_d() {
-                    self.cfg.set_raw("view", "3d");
-                }
-                self.cam_target.yaw += d;
-            }
-            Act::Tilt(d) => {
-                if !self.three_d() {
-                    self.cfg.set_raw("view", "3d");
-                }
-                self.cam_target.pitch = (self.cam_target.pitch + d).clamp(20.0, 88.0);
-                self.cfg.set_raw("pitch", &format!("{:.0}", self.cam_target.pitch));
-            }
             Act::Analyse if live => self.warn("El análisis se abre cuando termina la partida"),
             Act::Analyse => {
                 let (start, sans) = (g.positions[0].clone(), g.sans.clone());
@@ -1350,6 +1411,53 @@ impl App {
         }
     }
 
+    // ── the 3D camera ────────────────────────────────────────────────────────────────────────────────────────────
+
+    // Which way you face the board from: your side, or white's on the analysis board as it is turned.
+    fn base_yaw(&self) -> f64 {
+        let white = match self.tab {
+            Tab::Analysis => self.analysis.as_ref().is_none_or(|a| a.white_bottom),
+            _ => self.white_bottom(),
+        };
+        if white { 0.0 } else { 180.0 }
+    }
+
+    // Goes to one of the views (relative to your side), the short way round.
+    fn camera_view(&mut self, d: i64) {
+        if !self.three_d() {
+            self.cfg.set_raw("view", "3d");
+        }
+        let n = CAMERA_VIEWS.len() as i64;
+        self.cam_view = (self.cam_view as i64 + d).rem_euclid(n) as usize;
+        let (name, yaw, pitch, zoom) = CAMERA_VIEWS[self.cam_view];
+        let target = self.base_yaw() + yaw;
+        let now = self.cam_target.yaw;
+        self.cam_target = Camera { yaw: target + ((now - target) / 360.0).round() * 360.0, pitch, zoom };
+        self.cfg.set_raw("pitch", &format!("{pitch:.0}"));
+        self.cfg.set_raw("zoom", &format!("{zoom:.2}"));
+        self.say(format!("Cámara: {name}"));
+    }
+
+    // The camera keys, the same in a game and on the analysis board: true when the key was one of them.
+    fn camera_key(&mut self, k: &KeyEvent) -> bool {
+        let empty = self.entry.is_empty();
+        let a = match k.code {
+            KeyCode::Char('[') => Act::Rotate(-15.0),
+            KeyCode::Char(']') => Act::Rotate(15.0),
+            KeyCode::Char('{') => Act::Tilt(-6.0),
+            KeyCode::Char('}') => Act::Tilt(6.0),
+            KeyCode::Char('<') => Act::CamView(-1),
+            KeyCode::Char('>') => Act::CamView(1),
+            // only with nothing typed: O-O and e8=Q have them too
+            KeyCode::Char('+') if empty => Act::Zoom(1.12),
+            KeyCode::Char('-') if empty => Act::Zoom(1.0 / 1.12),
+            KeyCode::Char('=') if empty => Act::CamReset,
+            _ => return false,
+        };
+        self.act(a);
+        true
+    }
+
     // ── restarting in place ──────────────────────────────────────────────────────────────────────────────────────
 
     fn save_for_restart(&self) {
@@ -1378,6 +1486,9 @@ impl App {
             if let Some(id) = &a.game_id {
                 st.insert("a_game".into(), id.clone());
             }
+            if let Some(r) = &a.puzzle {
+                st.insert("puzzle".into(), format!("{} {}", r.p.id, r.p.daily));
+            }
         }
         st.insert("cfg_row".into(), self.cfg_row.to_string());
         st.insert("hist_sel".into(), self.hist_sel.to_string());
@@ -1387,7 +1498,8 @@ impl App {
     pub fn resume(&mut self, st: &std::collections::BTreeMap<String, String>) {
         let get = |k: &str| st.get(k).cloned().unwrap_or_default();
         self.cfg_row = get("cfg_row").parse().unwrap_or(0).min(SETTINGS.len() - 1);
-        if let (Some(fen), Some(moves)) = (st.get("a_fen"), st.get("a_moves")) {
+        let puzzle = st.get("puzzle").and_then(|p| p.split_once(' '));
+        if let (Some(fen), Some(moves), None) = (st.get("a_fen"), st.get("a_moves"), puzzle) {
             if let Some(start) = Analysis::from_fen(fen) {
                 let ucis: Vec<String> = moves.split_whitespace().map(String::from).collect();
                 let mut a = Analysis::from_ucis(start, &ucis, get("a_title"), get("a_sub"));
@@ -1396,6 +1508,10 @@ impl App {
                 a.game_id = st.get("a_game").cloned();
                 self.open_analysis(a);
             }
+        }
+        // a puzzle starts again from its beginning
+        if let Some((id, daily)) = puzzle {
+            self.reopen_puzzle(id.to_string(), daily == "true", get("tab") == "analysis");
         }
         if let Some(id) = st.get("game") {
             if self.api.is_some() {
@@ -1579,13 +1695,14 @@ impl App {
     fn analysis_step(&mut self, d: i64) {
         if let Some(a) = &mut self.analysis {
             let to = (a.ply as i64 + d).clamp(0, a.moves.len() as i64) as usize;
-            let next = (d == 1 && to > a.ply).then(|| a.moves[a.ply].clone());
+            let next = (d == 1 && to > a.ply).then(|| board::Motion::of(a.current(), &a.moves[a.ply])).flatten();
             a.go(to);
             self.selected = None;
-            if let Some(m) = next {
-                if let Some(from) = m.from() {
-                    self.slide = Some((from, m.to(), Instant::now()));
-                }
+            // going through moves quickly jumps; one at a time slides
+            let busy = self.slide.is_some_and(|(_, at)| at.elapsed() < SLIDE);
+            self.slide = None;
+            if let (Some(m), false) = (next, busy) {
+                self.slide = Some((m, Instant::now()));
             }
         }
     }
@@ -1596,10 +1713,11 @@ impl App {
     }
 
     fn analysis_move(&mut self, m: Move) {
-        let Some(a) = &mut self.analysis else { return };
-        if let Some(from) = m.from() {
-            self.slide = Some((from, m.to(), Instant::now()));
+        if self.solving() {
+            return self.puzzle_move(m);
         }
+        let Some(a) = &mut self.analysis else { return };
+        self.slide = board::Motion::of(a.current(), &m).map(|mo| (mo, Instant::now()));
         self.cursor = App::dest(&m);
         a.play(m);
         self.selected = None;
@@ -1621,7 +1739,9 @@ impl App {
                 return;
             }
         }
-        let mine = pos.board().piece_at(sq).is_some_and(|p| p.color == pos.turn());
+        // on a puzzle, only your own pieces
+        let yours = self.puzzle().filter(|r| !r.done).is_none_or(|r| r.color == pos.turn());
+        let mine = yours && pos.board().piece_at(sq).is_some_and(|p| p.color == pos.turn());
         self.selected = mine.then_some(sq);
     }
 
@@ -1638,9 +1758,13 @@ impl App {
                     Some(pos) => self.open_analysis(Analysis::new(pos, "Tablero de análisis".into(), "desde una posición".into())),
                     None => self.warn("Ese FEN no es una posición válida"),
                 },
+                "pista" | "p" => self.puzzle_hint(),
+                "solucion" | "solución" | "ver" => self.puzzle_give_up(),
+                "otro" | "siguiente" | "reto" => self.fetch_puzzle(false),
+                "hoy" | "diario" => self.fetch_puzzle(true),
                 "girar" | "g" => self.analysis_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)),
                 "motor" | "m" => self.analysis_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
-                "volver" | "partida" => {
+                "volver" | "partida" if !self.solving() => {
                     if let Some(a) = &mut self.analysis {
                         a.restore();
                     }
@@ -1649,7 +1773,8 @@ impl App {
                 "inicio" => self.tab = Tab::Home,
                 "teclas" => self.help = true,
                 "salir" => self.quit = true,
-                other => self.warn(format!("En el análisis: :fen, :girar, :motor, :volver, :lichess (no «{other}»)")),
+                other if self.puzzle().is_some() => self.warn(format!("En el reto: :pista, :solución, :otro, :hoy, :girar (no «{other}»)")),
+                other => self.warn(format!("En el análisis: :fen, :girar, :motor, :volver, :lichess, :reto (no «{other}»)")),
             }
             return;
         }
@@ -1670,11 +1795,10 @@ impl App {
     fn analysis_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let typing = self.entry_active();
+        if self.camera_key(&k) {
+            return;
+        }
         match k.code {
-            KeyCode::Char('[') => return self.act(Act::Rotate(-15.0)),
-            KeyCode::Char(']') => return self.act(Act::Rotate(15.0)),
-            KeyCode::Char('{') => return self.act(Act::Tilt(-6.0)),
-            KeyCode::Char('}') => return self.act(Act::Tilt(6.0)),
             KeyCode::Left => return self.analysis_step(-1),
             KeyCode::Right => return self.analysis_step(1),
             KeyCode::Up | KeyCode::Home if !(self.input() == "mixta" && k.code == KeyCode::Up) => return self.analysis_step(-100_000),
@@ -1687,6 +1811,10 @@ impl App {
                         }
                         self.cam_target.yaw += 180.0;
                     }
+                    'p' => self.puzzle_hint(),
+                    'g' => self.puzzle_give_up(),
+                    'n' => self.fetch_puzzle(false),
+                    's' if self.solving() => self.say("El motor mira cuando termine el reto"),
                     's' => {
                         if let Some(a) = &mut self.analysis {
                             a.engine_on = !a.engine_on;
@@ -1700,6 +1828,7 @@ impl App {
                     'v' => self.act(Act::View),
                     'o' => {
                         let url = match self.analysis.as_ref() {
+                            Some(Analysis { puzzle: Some(r), .. }) => format!("{}/training/{}", crate::lichess::base(), r.p.id),
                             Some(a) => match &a.game_id {
                                 Some(id) => format!("{}/{id}#{}", crate::lichess::base(), a.ply),
                                 None => format!("{}/analysis/{}", crate::lichess::base(), a.fen().replace(' ', "_")),
@@ -1762,7 +1891,10 @@ impl App {
             KeyCode::Char('s') => self.analysis_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)),
             KeyCode::Char('o') => self.analysis_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             KeyCode::Char('v') => self.act(Act::View),
-            KeyCode::Char('r') => {
+            KeyCode::Char('p') => self.puzzle_hint(),
+            KeyCode::Char('g') => self.puzzle_give_up(),
+            KeyCode::Char('n') => self.fetch_puzzle(false),
+            KeyCode::Char('r') if !self.solving() => {
                 if let Some(a) = &mut self.analysis {
                     a.restore();
                 }
@@ -1774,6 +1906,249 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    // ── puzzles ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+    // Today's puzzle, kept to show on Inicio; `open` opens it as soon as it arrives.
+    fn load_daily(&mut self, open: bool) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::lichess::public("/api/puzzle/daily");
+            let _ = tx.send(Msg::Apply(Box::new(move |app| {
+                app.puzzle_loading = false;
+                match r {
+                    Ok(v) => {
+                        app.daily = Some(v.clone());
+                        if open {
+                            app.open_puzzle(&v, true);
+                        }
+                    }
+                    Err(e) if open => app.warn(format!("El reto del día no llegó: {e}")),
+                    Err(_) => {}
+                }
+            })));
+        });
+    }
+
+    pub fn fetch_puzzle(&mut self, daily: bool) {
+        if daily {
+            if let Some(v) = self.daily.clone() {
+                return self.open_puzzle(&v, true);
+            }
+        }
+        if self.puzzle_loading {
+            return;
+        }
+        self.puzzle_loading = true;
+        self.say(if daily { "Trayendo el reto del día…" } else { "Buscando un reto…" });
+        if daily {
+            return self.load_daily(true);
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::lichess::public("/api/puzzle/next");
+            let _ = tx.send(Msg::Apply(Box::new(move |app| {
+                app.puzzle_loading = false;
+                match r {
+                    Ok(v) => app.open_puzzle(&v, false),
+                    Err(e) => app.warn(format!("No llegó el reto: {e}")),
+                }
+            })));
+        });
+    }
+
+    fn reopen_puzzle(&mut self, id: String, daily: bool, stay: bool) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let r = crate::lichess::public(&format!("/api/puzzle/{id}"));
+            let _ = tx.send(Msg::Apply(Box::new(move |app| {
+                if let Ok(v) = r {
+                    let was = app.tab;
+                    app.open_puzzle(&v, daily);
+                    if !stay {
+                        app.tab = was;
+                    }
+                }
+            })));
+        });
+    }
+
+    pub fn open_puzzle(&mut self, v: &Value, daily: bool) {
+        let Some(p) = crate::puzzle::Puzzle::from(v, daily) else {
+            return self.warn("Lichess mandó un reto que no se entiende");
+        };
+        if let Some(e) = &mut self.engine {
+            e.stop();
+        }
+        self.slide = None;
+        self.open_analysis(p.board());
+        if self.tab == Tab::Analysis {
+            self.note = None;
+        }
+    }
+
+    pub fn puzzle(&self) -> Option<&crate::puzzle::Run> {
+        self.analysis.as_ref().and_then(|a| a.puzzle.as_ref())
+    }
+    fn solving(&self) -> bool {
+        self.puzzle().is_some_and(|r| !r.done)
+    }
+
+    // A move of yours on a puzzle: the one, or not.
+    fn puzzle_move(&mut self, m: Move) {
+        let Some(a) = &mut self.analysis else { return };
+        let Some(r) = &a.puzzle else { return };
+        if a.ply != a.moves.len() {
+            a.go(a.moves.len());
+            self.slide = None;
+            return self.say("De vuelta al reto: juega desde aquí");
+        }
+        if r.next.is_some() || a.current().turn() != r.color {
+            return self.say("Espera la respuesta");
+        }
+        let pos = a.current().clone();
+        let right = r.right(&pos, &m);
+        self.slide = board::Motion::of(&pos, &m).map(|mo| (mo, Instant::now()));
+        self.cursor = App::dest(&m);
+        self.selected = None;
+        let mates = { let mut after = pos.clone(); after.play_unchecked(&m); after.is_checkmate() };
+        a.play(m);
+        a.due = None;
+        let r = a.puzzle.as_mut().expect("a puzzle");
+        r.hint = 0;
+        if !right {
+            r.mistakes += 1;
+            r.next = Some((Instant::now() + SLIDE + Duration::from_millis(450), crate::puzzle::Next::Undo));
+            return self.warn("No es esa · prueba otra");
+        }
+        r.step += 1;
+        if mates || r.step >= r.p.solution.len() {
+            r.step = r.p.solution.len();
+            return self.puzzle_over();
+        }
+        r.next = Some((Instant::now() + SLIDE + Duration::from_millis(200), crate::puzzle::Next::Reply));
+        self.say("Bien · sigue");
+    }
+
+    // What a puzzle does on its own: the opening move, the replies, a wrong move taken back, the solution shown.
+    fn puzzle_tick(&mut self) -> bool {
+        use crate::puzzle::Next;
+        let Some(a) = &mut self.analysis else { return false };
+        let Some(r) = &mut a.puzzle else { return false };
+        let Some((at, what)) = r.next else { return false };
+        if Instant::now() < at {
+            return false;
+        }
+        r.next = None;
+        let color = r.color;
+        let mut over = false;
+        match what {
+            Next::Intro => {
+                if a.ply < a.moves.len() {
+                    self.slide = board::Motion::of(a.current(), &a.moves[a.ply]).map(|mo| (mo, Instant::now()));
+                    a.go(a.moves.len());
+                    a.due = None;
+                }
+            }
+            Next::Undo => {
+                a.take_back();
+                a.due = None;
+                self.slide = None;
+            }
+            Next::Reply | Next::Show => {
+                a.go(a.moves.len());
+                let pos = a.current().clone();
+                let r = a.puzzle.as_mut().expect("a puzzle");
+                match r.expected(&pos) {
+                    None => over = true,
+                    Some(m) => {
+                        r.step += 1;
+                        r.hint = 0;
+                        if r.step >= r.p.solution.len() {
+                            over = true;
+                        } else if what == Next::Show {
+                            r.next = Some((Instant::now() + SLIDE + Duration::from_millis(500), Next::Show));
+                        }
+                        self.slide = board::Motion::of(&pos, &m).map(|mo| (mo, Instant::now()));
+                        self.cursor = App::dest(&m);
+                        a.play(m);
+                        a.due = None;
+                    }
+                }
+            }
+        }
+        if over {
+            self.puzzle_over();
+        } else if what == Next::Intro {
+            let side = if color == Color::White { "blancas" } else { "negras" };
+            self.say(format!("Juegas con {side}: encuentra la mejor jugada"));
+        }
+        true
+    }
+
+    fn puzzle_over(&mut self) {
+        let Some(a) = &mut self.analysis else { return };
+        let Some(r) = &mut a.puzzle else { return };
+        r.done = true;
+        r.next = None;
+        let (id, rating, how, clean, daily) = (r.p.id.clone(), r.p.rating, r.result(), r.clean(), r.p.daily);
+        // now the engine may look
+        a.engine_on = true;
+        a.due = Some(Instant::now() + SLIDE);
+        self.solved.retain(|(i, ..)| *i != id);
+        self.solved.push((id.clone(), rating, how));
+        if daily {
+            self.cfg.set_raw("daily", &format!("{id} {how}"));
+        }
+        match how {
+            "resuelto" => self.say(if clean { "Resuelto · n otro reto" } else { "Resuelto" }),
+            "visto" => self.say("Esa era la solución · n otro reto"),
+            _ => self.say("Resuelto con ayuda · n otro reto"),
+        }
+    }
+
+    fn puzzle_hint(&mut self) {
+        let Some(a) = &mut self.analysis else { return };
+        let pos = a.current().clone();
+        let Some(r) = &mut a.puzzle else { return };
+        if r.done || r.next.is_some() || pos.turn() != r.color || a.ply != a.moves.len() {
+            return;
+        }
+        let Some((from, _)) = r.hint_squares(&pos) else { return };
+        if r.hint == 0 {
+            r.hints += 1;
+        }
+        r.hint = (r.hint + 1).min(2);
+        self.selected = Some(from);
+        self.cursor = from;
+    }
+
+    fn puzzle_give_up(&mut self) {
+        use crate::puzzle::Next;
+        let Some(a) = &mut self.analysis else { return };
+        let Some(r) = &a.puzzle else { return };
+        if r.done {
+            return;
+        }
+        // a wrong move still on the board goes first; the solution follows it
+        let wrong = r.next.is_some_and(|(_, n)| n == Next::Undo);
+        if wrong {
+            a.take_back();
+        }
+        a.go(a.moves.len());
+        let r = a.puzzle.as_mut().expect("a puzzle");
+        r.gave_up = true;
+        r.next = Some((Instant::now() + Duration::from_millis(if wrong { 250 } else { 0 }), Next::Show));
+        self.selected = None;
+    }
+
+    // Whether the daily puzzle was done, and how: from the settings, for today's id.
+    pub fn daily_result(&self) -> Option<String> {
+        let id = self.daily.as_ref()?["puzzle"]["id"].as_str()?;
+        let saved = self.cfg.get_raw("daily")?;
+        let (sid, how) = saved.split_once(' ')?;
+        (sid == id).then(|| how.to_string())
     }
 
     // ── keys ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1913,7 +2288,7 @@ impl App {
             r.extend(SEEKS.iter().map(|&(t, i)| Row::Seek(t, i)));
             r.push(Row::Rated);
             r.extend([Row::Head("A tu medida"), Row::Clock, Row::Side, Row::Ai, Row::Friend]);
-            r.extend([Row::Head("Estudiar"), Row::History, Row::Board]);
+            r.extend([Row::Head("Entrenar"), Row::Daily, Row::Puzzle, Row::History, Row::Board]);
             return r;
         }
         let mut r = vec![Row::Head("Tus partidas")];
@@ -1921,11 +2296,15 @@ impl App {
             r.push(Row::Info("Ninguna en curso".into()));
         }
         r.extend((0..self.playing.len()).map(Row::Game));
-        r.push(Row::Head("Retos"));
+        r.push(Row::Head("Desafíos"));
         if self.challenges.is_empty() {
-            r.push(Row::Info("Nadie te ha retado".into()));
+            r.push(Row::Info("Nadie te ha desafiado".into()));
         }
         r.extend((0..self.challenges.len()).map(Row::Challenge));
+        if !self.solved.is_empty() {
+            r.push(Row::Head("Retos de hoy"));
+            r.extend(self.solved.iter().rev().take(6).map(|(id, rating, how)| Row::Info(format!("#{id:<8} {rating:<6} {how}"))));
+        }
         if let Some(me) = &self.me {
             r.push(Row::Head("Tu perfil"));
             r.extend(me.ratings.iter().map(|(name, rating, prov)| Row::Info(format!("{name:<20} {rating}{}", if *prov { "?" } else { "" }))));
@@ -1989,6 +2368,8 @@ impl App {
             Row::Ai => self.play_ai(),
             Row::Friend => self.field = Some(Field { label: "Retar a", text: String::new(), purpose: FieldFor::Friend }),
             Row::History => self.show_history(),
+            Row::Daily => self.fetch_puzzle(true),
+            Row::Puzzle => self.fetch_puzzle(false),
             Row::Board => self.open_analysis(Analysis::new(shakmaty::Chess::default(), "Tablero de análisis".into(), "desde el principio".into())),
             Row::Game(i) => {
                 if let Some(id) = self.playing.get(i).map(|g| g.id.clone()) {
@@ -2071,11 +2452,10 @@ impl App {
             return;
         }
         // in every mode: the camera, the moves already played, Ctrl and a letter
+        if self.camera_key(&k) {
+            return;
+        }
         match k.code {
-            KeyCode::Char('[') => return self.act(Act::Rotate(-15.0)),
-            KeyCode::Char(']') => return self.act(Act::Rotate(15.0)),
-            KeyCode::Char('{') => return self.act(Act::Tilt(-6.0)),
-            KeyCode::Char('}') => return self.act(Act::Tilt(6.0)),
             KeyCode::Left if shift => return self.step_view(-1),
             KeyCode::Right if shift => return self.step_view(1),
             KeyCode::Home => return self.step_view(-10_000),
@@ -2288,9 +2668,50 @@ impl App {
 
     // ── the mouse ────────────────────────────────────────────────────────────────────────────────────────────────
 
+    fn click_3d(&mut self, x: usize, y: usize) -> bool {
+        let Some((bx, by, proj, ux, uy)) = self.hits.board3d else { return false };
+        let Some(sq) = (x >= bx && y >= by).then(|| proj.pick_at((x - bx) as f64 * ux + ux / 2.0, (y - by) as f64 * uy + uy / 2.0)).flatten() else { return false };
+        self.cursor = sq;
+        if self.tab == Tab::Analysis {
+            self.analysis_select(sq);
+        } else {
+            self.select_or_move(sq);
+        }
+        true
+    }
+
     fn mouse(&mut self, m: MouseEvent) -> bool {
         let (x, y) = (m.column as usize, m.row as usize);
+        // on the 3D board a press may become a drag that turns the camera; it is a click only if it does not move
+        let on_3d = matches!(self.tab, Tab::Game | Tab::Analysis) && self.hits.board3d.is_some_and(|(bx, by, ..)| x >= bx && y >= by) && self.modal.is_none() && self.field.is_none() && !self.help;
         match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if on_3d => {
+                self.drag = Some((x, y, self.cam_target, false));
+                return false;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some((x0, y0, cam, _)) = self.drag else { return false };
+                let (dx, dy) = (x as f64 - x0 as f64, y as f64 - y0 as f64);
+                if dx.abs() + dy.abs() < 1.0 {
+                    return false;
+                }
+                let target = Camera { yaw: cam.yaw - dx * 3.0, pitch: (cam.pitch - dy * 2.5).clamp(20.0, 88.0), zoom: cam.zoom };
+                self.cam_target = target;
+                self.cam = target;
+                self.drag = Some((x0, y0, cam, true));
+                return true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                match self.drag.take() {
+                    Some((_, _, _, true)) => self.cfg.set_raw("pitch", &format!("{:.0}", self.cam_target.pitch)),
+                    Some((x0, y0, _, false)) => {
+                        // a click: the square under where it was pressed
+                        return self.click_3d(x0, y0);
+                    }
+                    None => {}
+                }
+                return false;
+            }
             MouseEventKind::Down(MouseButton::Left) => {}
             MouseEventKind::Down(MouseButton::Right) if self.tab == Tab::Game => {
                 self.selected = None;
@@ -2489,6 +2910,84 @@ mod tests {
         // Cmd Shift R asks for it
         app.key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SUPER | KeyModifiers::SHIFT));
         assert!(app.restart && app.quit);
+    }
+
+    #[test]
+    fn the_camera_has_room_to_play() {
+        let mut app = app_with("e2e4");
+        app.cfg.set_raw("view", "3d");
+        // the views go round, from your side, the short way
+        app.game_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE));
+        assert_eq!((app.cam_target.yaw, app.cam_target.pitch), (45.0, 40.0));
+        app.game_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        app.game_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE));
+        assert_eq!(app.cam_target.yaw, -45.0, "esquina opuesta, not all the way round");
+        // zoom, and = back to normal; with something typed, + is part of the move
+        app.game_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        assert!(app.cam_target.zoom > 1.0);
+        app.game_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE));
+        assert_eq!((app.cam_target.yaw, app.cam_target.pitch, app.cam_target.zoom), (0.0, 52.0, 1.0));
+        app.entry = "Qh5".into();
+        app.game_key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+        assert_eq!(app.entry, "Qh5+");
+        // a drag on the board turns it; a press without moving is a click
+        app.hits.board3d = Some((1, 2, Proj::new(app.cam, 80, 60), 1.0, 2.0));
+        let at = |kind, x, y| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
+        app.mouse(at(MouseEventKind::Down(MouseButton::Left), 40, 20));
+        app.mouse(at(MouseEventKind::Drag(MouseButton::Left), 50, 17));
+        app.mouse(at(MouseEventKind::Up(MouseButton::Left), 50, 17));
+        assert_eq!((app.cam_target.yaw, app.cam_target.pitch), (-30.0, 59.5));
+    }
+
+    #[test]
+    fn a_puzzle_takes_back_wrong_moves_and_answers_right_ones() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut app = App::new(tx, Config::default());
+        app.open_puzzle(&crate::puzzle::tests::daily(), true);
+        assert_eq!(app.tab, Tab::Analysis);
+        let settle = |app: &mut App| {
+            for _ in 0..50 {
+                if let Some(r) = app.analysis.as_mut().and_then(|a| a.puzzle.as_mut()) {
+                    if let Some((_, n)) = r.next {
+                        r.next = Some((Instant::now(), n));
+                    }
+                }
+                app.puzzle_tick();
+            }
+        };
+        settle(&mut app); // f4 is played
+        let a = app.analysis.as_ref().unwrap();
+        assert_eq!(a.ply, a.moves.len());
+        let n = a.moves.len();
+        // a wrong move is shown, then taken back
+        app.entry = "Qg4".into();
+        app.submit_analysis();
+        assert_eq!(app.analysis.as_ref().unwrap().moves.len(), n + 1);
+        settle(&mut app);
+        assert_eq!(app.analysis.as_ref().unwrap().moves.len(), n);
+        assert_eq!(app.puzzle().unwrap().mistakes, 1);
+        // the right one brings the reply, and the last one solves it
+        app.entry = "Bg4".into();
+        app.submit_analysis();
+        settle(&mut app);
+        assert_eq!(app.analysis.as_ref().unwrap().moves.len(), n + 2);
+        app.entry = "Rxd8".into();
+        app.submit_analysis();
+        let r = app.puzzle().unwrap();
+        assert!(r.done);
+        assert_eq!(r.result(), "con ayuda");
+        assert!(app.analysis.as_ref().unwrap().engine_on);
+        assert_eq!(app.solved.len(), 1);
+        // a hint marks the piece; giving up plays the rest
+        app.open_puzzle(&crate::puzzle::tests::daily(), false);
+        settle(&mut app);
+        app.puzzle_hint();
+        assert_eq!(app.selected, Some(Square::D7));
+        app.puzzle_give_up();
+        settle(&mut app);
+        let r = app.puzzle().unwrap();
+        assert!(r.done && r.gave_up);
+        assert_eq!(r.result(), "visto");
     }
 
     #[test]

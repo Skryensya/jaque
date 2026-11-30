@@ -2,7 +2,7 @@
 // whatever size the square has, from 8 columns up), symbols (♚♛♜♝♞♟, filled and coloured) or letters. Every row is exactly as wide
 // as the board, and `hit` turns a click back into a square.
 use crate::ui::{bgc, fgc, mix, Rgb, PREMOVE, RED, RESET, YELLOW};
-use shakmaty::{Board, Color, Role, Square};
+use shakmaty::{Board, CastlingSide, Chess, Color, Move, Piece, Position, Role, Square};
 
 pub struct Theme {
     pub light: Rgb,
@@ -89,6 +89,59 @@ pub fn piece_colors(c: Color) -> (Rgb, Rgb) {
     match c {
         Color::White => ([246, 242, 230], [28, 28, 28]),
         Color::Black => ([48, 46, 52], [8, 8, 8]),
+    }
+}
+
+// A move being shown: from where to where (the king's square when castling), the rook's way too then, and what it
+// takes and where (not the same square for en passant).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Motion {
+    pub from: Square,
+    pub to: Square,
+    pub rook: Option<(Square, Square)>,
+    pub taken: Option<(Square, Piece)>,
+}
+impl Motion {
+    // The move `m` made from `pos` (the position before it).
+    pub fn of(pos: &Chess, m: &Move) -> Option<Motion> {
+        let from = m.from()?;
+        let (to, rook) = match *m {
+            Move::Castle { king, rook } => {
+                let side = if rook.file() > king.file() { CastlingSide::KingSide } else { CastlingSide::QueenSide };
+                (Square::from_coords(side.king_to_file(), king.rank()), Some((rook, Square::from_coords(side.rook_to_file(), king.rank()))))
+            }
+            _ => (m.to(), None),
+        };
+        let taken = m.capture().map(|role| {
+            let at = match *m {
+                Move::EnPassant { from, to } => Square::from_coords(to.file(), from.rank()),
+                _ => m.to(),
+            };
+            (at, Piece { color: !pos.turn(), role })
+        });
+        Some(Motion { from, to, rook, taken })
+    }
+}
+
+// A move part of the way through: t from 0 to 1.
+#[derive(Clone, Copy, Debug)]
+pub struct Anim {
+    pub m: Motion,
+    pub t: f64,
+}
+impl Anim {
+    // Eased in and out: it sets off, flies, and settles.
+    pub fn ease(&self) -> f64 {
+        let t = self.t.clamp(0.0, 1.0);
+        if t < 0.5 { 4.0 * t * t * t } else { 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0 }
+    }
+    // How high the piece is lifted: none at either end, most half way.
+    pub fn lift(&self) -> f64 {
+        (std::f64::consts::PI * self.t.clamp(0.0, 1.0)).sin()
+    }
+    // What hashes it, so an image is sent again only when it shows something else.
+    pub fn key(&self) -> (Motion, i64) {
+        (self.m, (self.t * 100.0).round() as i64)
     }
 }
 
@@ -309,6 +362,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn moves_know_what_moves_with_them() {
+        let play = |ucis: &[&str]| {
+            let mut pos = Chess::default();
+            let mut last = None;
+            for u in ucis {
+                let m = crate::game::parse_uci(&pos, u).unwrap();
+                last = Motion::of(&pos, &m);
+                pos.play_unchecked(&m);
+            }
+            last.unwrap()
+        };
+        let castle = play(&["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5", "e1g1"]);
+        assert_eq!((castle.from, castle.to, castle.rook, castle.taken), (Square::E1, Square::G1, Some((Square::H1, Square::F1)), None));
+        let take = play(&["e2e4", "d7d5", "e4d5"]);
+        assert_eq!(take.taken, Some((Square::D5, Piece { color: Color::Black, role: Role::Pawn })));
+        let passant = play(&["e2e4", "a7a6", "e4e5", "d7d5", "e5d6"]);
+        assert_eq!(passant.taken.map(|t| t.0), Some(Square::D5), "en passant takes beside it");
+        let a = Anim { m: take, t: 0.5 };
+        assert!((a.ease() - 0.5).abs() < 1e-9 && (a.lift() - 1.0).abs() < 1e-9);
+        assert!(Anim { m: take, t: 0.1 }.ease() < 0.1, "it sets off slowly");
     }
 
     #[test]

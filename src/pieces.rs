@@ -1,6 +1,7 @@
-// The pieces as pixel art, drawn by hand: 8×8 for small squares, 16×16 with an outline, a body, its shade and a
-// highlight. Larger sizes repeat each pixel (nearest neighbour), so they stay crisp blocks at any scale: in text
-// (half blocks) and in images alike.
+// The pieces as pixel art: silhouettes drawn by hand (8×8 for small squares, 16×16), shaded here as turned wood under
+// a light from the upper left: each row a cylinder (a glint, light, body, shade, deep shade, and a little light
+// bounced back at the far edge), each part's top edge lit and its bottom edge darker. Larger sizes repeat each pixel
+// (nearest neighbour), so they stay crisp blocks at any scale: in text (half blocks) and in images alike.
 use shakmaty::Role;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -135,28 +136,76 @@ fn large(role: Role) -> [&'static str; 16] {
 pub enum Px {
     Empty,
     Line,
+    Glint,
     Light,
     Body,
     Dark,
+    Deep,
 }
 
-fn px(c: u8) -> Px {
-    match c {
-        b'o' => Px::Line,
-        b'+' => Px::Light,
-        b'#' => Px::Body,
-        b'-' => Px::Dark,
-        _ => Px::Empty,
+const TONES: [Px; 5] = [Px::Glint, Px::Light, Px::Body, Px::Dark, Px::Deep];
+
+// Shades a silhouette (rows of '.', 'o' and anything else for the body) as described at the top.
+fn shaded(rows: &[&str]) -> Vec<Px> {
+    let n = rows.len();
+    let grid: Vec<Vec<u8>> = rows.iter().map(|r| r.bytes().collect()).collect();
+    let body = |x: i64, y: i64| x >= 0 && y >= 0 && (y as usize) < n && (x as usize) < n && !matches!(grid[y as usize][x as usize], b'.' | b'o');
+    let mut out = vec![Px::Empty; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let c = grid[y][x];
+            if c == b'o' {
+                out[y * n + x] = Px::Line;
+                continue;
+            }
+            if c == b'.' {
+                continue;
+            }
+            // the run of body this pixel is in, along its row
+            let (mut l, mut r) = (x as i64, x as i64);
+            while body(l - 1, y as i64) {
+                l -= 1;
+            }
+            while body(r + 1, y as i64) {
+                r += 1;
+            }
+            let span = (r - l).max(1) as f64;
+            let t = (x as i64 - l) as f64 / span;
+            // across: a turned cylinder lit from the left, the light bounced back at the far edge
+            let mut tone: i64 = if span < 2.0 {
+                2
+            } else if t < 0.12 {
+                1
+            } else if t < 0.3 {
+                0
+            } else if t < 0.55 {
+                1
+            } else if t < 0.78 {
+                2
+            } else if t < 0.93 {
+                3
+            } else {
+                4
+            };
+            if span >= 4.0 && x as i64 == r && tone == 4 {
+                tone = 3; // reflected light at the rim
+            }
+            // down: a part's top edge catches the light, its bottom edge is in shadow
+            if !body(x as i64, y as i64 - 1) {
+                tone -= 1;
+            }
+            if !body(x as i64, y as i64 + 1) {
+                tone += 1;
+            }
+            out[y * n + x] = TONES[tone.clamp(0, 4) as usize];
+        }
     }
+    out
 }
 
 // The sprite that suits a size: 8×8 below 12 pixels, 16×16 from there on. Returns its side and its pixels.
 pub fn sprite(role: Role, n: usize) -> (usize, Vec<Px>) {
-    if n < 12 {
-        (8, small(role).iter().flat_map(|r| r.bytes().map(px)).collect())
-    } else {
-        (16, large(role).iter().flat_map(|r| r.bytes().map(px)).collect())
-    }
+    if n < 12 { (8, shaded(&small(role))) } else { (16, shaded(&large(role))) }
 }
 
 thread_local!(static CACHE: RefCell<HashMap<(Role, usize), Rc<Vec<Px>>>> = RefCell::new(HashMap::new()));
@@ -173,18 +222,24 @@ pub fn raster(role: Role, n: usize) -> Rc<Vec<Px>> {
     out
 }
 
-// A piece's colours: highlight, body, shade, outline.
-pub fn palette(white: bool) -> [[u8; 3]; 4] {
-    if white { [[255, 253, 246], [238, 230, 212], [190, 176, 154], [36, 30, 38]] } else { [[124, 118, 136], [72, 68, 82], [42, 38, 50], [10, 8, 14]] }
+// A piece's colours: glint, light, body, shade, deep shade, outline. Warm ivory and cool ebony.
+pub fn palette(white: bool) -> [[u8; 3]; 6] {
+    if white {
+        [[255, 255, 252], [248, 242, 228], [228, 216, 194], [194, 176, 150], [150, 132, 110], [44, 34, 40]]
+    } else {
+        [[150, 146, 170], [104, 100, 122], [72, 68, 86], [48, 44, 60], [30, 27, 40], [8, 6, 12]]
+    }
 }
 pub fn shade(p: Px, white: bool) -> Option<[u8; 3]> {
-    let [light, body, dark, line] = palette(white);
+    let [glint, light, body, dark, deep, line] = palette(white);
     match p {
         Px::Empty => None,
         Px::Line => Some(line),
+        Px::Glint => Some(glint),
         Px::Light => Some(light),
         Px::Body => Some(body),
         Px::Dark => Some(dark),
+        Px::Deep => Some(deep),
     }
 }
 
@@ -202,6 +257,9 @@ mod tests {
                 assert_eq!(r.len(), n * n);
                 assert!(r.contains(&Px::Line));
             }
+            // shaded: light on the left, shadow on the right
+            let r = raster(role, 16);
+            assert!(r.contains(&Px::Glint) && r.contains(&Px::Dark), "{role:?}");
             // at twice the size each pixel is a 2×2 block
             let (one, two) = (raster(role, 16), raster(role, 32));
             assert!((0..16 * 16).all(|i| two[(i / 16) * 2 * 32 + (i % 16) * 2] == one[i]));

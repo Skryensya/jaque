@@ -52,11 +52,12 @@ pub struct Analysis {
     pub source: String,
     pub engine_on: bool,
     pub due: Option<Instant>, // when to ask for an evaluation of where it is now
+    pub puzzle: Option<crate::puzzle::Run>,
 }
 
 impl Analysis {
     pub fn new(start: Chess, title: String, sub: String) -> Analysis {
-        Analysis { title, sub, game_id: None, white_bottom: true, positions: vec![start.clone()], start, moves: vec![], sans: vec![], ply: 0, original: None, lines: vec![], depth: 0, source: String::new(), engine_on: true, due: Some(Instant::now()) }
+        Analysis { title, sub, game_id: None, white_bottom: true, positions: vec![start.clone()], start, moves: vec![], sans: vec![], ply: 0, original: None, lines: vec![], depth: 0, source: String::new(), engine_on: true, due: Some(Instant::now()), puzzle: None }
     }
     // A game, from its SAN moves (as the history gives them), ending on its last position.
     pub fn from_sans(start: Chess, sans: &[String], title: String, sub: String) -> Analysis {
@@ -136,6 +137,16 @@ impl Analysis {
         self.lines.clear();
         self.depth = 0;
         self.due = Some(Instant::now() + std::time::Duration::from_millis(180));
+    }
+    // The last move gone, when it is the one on the board (a puzzle's wrong move).
+    pub fn take_back(&mut self) {
+        if self.ply > 0 && self.ply == self.moves.len() {
+            self.moves.pop();
+            self.sans.pop();
+            self.positions.pop();
+            self.ply -= 1;
+            self.moved();
+        }
     }
     // Whether the moves are no longer the game's.
     pub fn exploring(&self) -> bool {

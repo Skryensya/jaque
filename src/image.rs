@@ -2,10 +2,10 @@
 // its own small resolution (16 pixels a square), then every pixel made a square block by a whole factor, so it is
 // crisp at any size. Encoded as PNG and placed under the text, below the cells' backgrounds, so modals and help
 // still cover it. Other terminals keep the board in text.
-use crate::board::{Marks, Theme};
+use crate::board::{Anim, Marks, Theme};
 use crate::ui::{mix, Rgb, PREMOVE, RED, YELLOW};
 use base64::Engine;
-use shakmaty::{Board, Color, Role, Square};
+use shakmaty::{Board, Color, Piece, Role, Square};
 use std::io::Write;
 
 pub fn supported() -> bool {
@@ -18,17 +18,35 @@ pub const CLEAR: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 pub fn delete(id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\")
 }
-// Places a PNG at 1-indexed row/col over cols×rows cells, under the cells' backgrounds (z), as image `id`.
-pub fn place(png: &[u8], row: usize, col: usize, cols: usize, rows: usize, id: u32) -> String {
+// A new picture of the board goes in two steps, a frame apart: first its data, not shown, so the terminal can decode
+// it at its own pace; then, once it surely has, it is put on screen in the same instant the old one goes. Never two
+// pictures at once (no ghost of the last frame through the new one's transparent corners), never none (no blink).
+pub fn transmit(png: &[u8], id: u32) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-    let mut s = format!("\x1b[{row};{col}H");
+    let mut s = String::new();
     let chunks: Vec<&[u8]> = b64.as_bytes().chunks(4096).collect();
     for (i, chunk) in chunks.iter().enumerate() {
-        let head = if i == 0 { format!("a=T,f=100,i={id},c={cols},r={rows},C=1,z=-1073741825,") } else { String::new() };
+        let head = if i == 0 { format!("a=t,f=100,i={id},") } else { String::new() };
         let more = u8::from(i + 1 < chunks.len());
         s.push_str(&format!("\x1b_G{head}q=2,m={more};{}\x1b\\", String::from_utf8_lossy(chunk)));
     }
     s
+}
+// Shows an image already sent at 1-indexed row/col over cols×rows cells, under the cells' backgrounds, so text and
+// modals stay on top.
+pub fn show(id: u32, row: usize, col: usize, cols: usize, rows: usize) -> String {
+    format!("\x1b[{row};{col}H\x1b_Ga=p,i={id},c={cols},r={rows},C=1,z=-1073741825,q=2\x1b\\")
+}
+
+// A picture sent and waiting to be shown on the next frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    pub key: u64,
+    pub id: u32,
+    pub row: usize,
+    pub col: usize,
+    pub cols: usize,
+    pub rows: usize,
 }
 
 // RGBA, transparent where nothing is drawn.
@@ -62,10 +80,18 @@ impl Img {
     }
     // A piece n pixels square, its top-left at (x, y): the sprite with each pixel repeated to fill it.
     pub fn piece(&mut self, role: Role, white: bool, x: i64, y: i64, n: usize) {
+        self.piece_dither(role, white, x, y, n, false);
+    }
+    // The same, every other pixel only when it is fading out.
+    pub fn piece_dither(&mut self, role: Role, white: bool, x: i64, y: i64, n: usize, fading: bool) {
         let px = crate::pieces::raster(role, n);
         for (i, p) in px.iter().enumerate() {
+            let (dx, dy) = ((i % n) as i64, (i / n) as i64);
+            if fading && (dx + dy) % 2 == 1 {
+                continue;
+            }
             if let Some(c) = crate::pieces::shade(*p, white) {
-                self.set(x + (i % n) as i64, y + (i / n) as i64, c);
+                self.set(x + dx, y + dy, c);
             }
         }
     }
@@ -125,14 +151,14 @@ fn crc32(bytes: &[u8]) -> u32 {
 
 // The flat board for a box of w×h pixels: drawn at 16 pixels a square (8 when the box is small), then scaled up by
 // the largest whole factor that fits.
-pub fn board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, w: usize, h: usize, slide: Option<(Square, Square, f64)>) -> Img {
+pub fn board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, w: usize, h: usize, slide: Option<Anim>) -> Img {
     let side = w.min(h);
     let sq = if side >= 256 { 16 } else { 8 };
     let scale = (side / (8 * sq)).max(1);
     small_board(board, white_bottom, marks, theme, accent, sq, slide).upscale(scale, w, h)
 }
 
-fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, sq: usize, slide: Option<(Square, Square, f64)>) -> Img {
+fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, sq: usize, slide: Option<Anim>) -> Img {
     let n = 8 * sq;
     let mut img = Img::new(n, n);
     let s = sq as i64;
@@ -178,21 +204,41 @@ fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, 
             }
         }
     }
-    // pieces, the moving one last; each with a row of shadow under it
-    let moving = slide.map(|(from, to, t)| {
-        let e = 1.0 - (1.0 - t).powi(3);
-        let ((fx, fy), (tx, ty)) = (at(from), at(to));
-        (to, (fx + ((tx - fx) as f64 * e).round() as i64, fy + ((ty - fy) as f64 * e).round() as i64))
-    });
-    let mut order: Vec<Square> = Square::ALL.into_iter().filter(|q| board.piece_at(*q).is_some()).collect();
-    order.sort_by_key(|q| moving.is_some_and(|(to, _)| to == *q));
-    for q in order {
-        let p = board.piece_at(q).expect("a piece");
-        let (x, y) = moving.filter(|(to, _)| *to == q).map_or_else(|| at(q), |(_, xy)| xy);
-        for dx in (s * 3 / 16)..=(s * 12 / 16) {
-            img.tint(x + dx, y + s - 1, [0, 0, 0], 0.28);
+    // pieces: what the move takes until it is about to land (fading in a dither), the still ones, then the rook and the
+    // moving piece, lifted along their way over their shadows
+    let lerp = |a: (i64, i64), b: (i64, i64), e: f64| (a.0 + ((b.0 - a.0) as f64 * e).round() as i64, a.1 + ((b.1 - a.1) as f64 * e).round() as i64);
+    let mut draw: Vec<(Piece, (i64, i64), i64, u8)> = vec![]; // piece, where it stands, how high, 0 solid · 1 fading
+    if let Some(a) = slide {
+        if let Some((q, p)) = a.m.taken.filter(|_| a.t < 0.8) {
+            draw.push((p, at(q), 0, u8::from(a.t > 0.45)));
         }
-        img.piece(p.role, p.color == Color::White, x, y, sq);
+    }
+    for q in Square::ALL {
+        let Some(p) = board.piece_at(q) else { continue };
+        let (mut xy, mut up) = (at(q), 0);
+        if let Some(a) = slide {
+            if a.m.to == q {
+                xy = lerp(at(a.m.from), at(a.m.to), a.ease());
+                up = (a.lift() * s as f64 * if p.role == Role::Knight { 0.32 } else { 0.2 }).round() as i64;
+            } else if let Some((rf, rt)) = a.m.rook.filter(|r| r.1 == q) {
+                xy = lerp(at(rf), at(rt), a.ease());
+                up = (a.lift() * s as f64 * 0.08).round() as i64;
+            }
+        }
+        draw.push((p, xy, up, 0));
+    }
+    // the ones in flight last, on top
+    draw.sort_by_key(|(_, _, up, _)| *up > 0);
+    for (p, (x, y), up, fade) in draw {
+        // a soft shadow below and to the right, smaller the higher the piece is
+        let narrow = up / 2;
+        for dx in (s * 4 / 16 + narrow)..=(s * 13 / 16 - narrow) {
+            img.tint(x + dx + 1, y + s - 1, [0, 0, 0], 0.3);
+        }
+        for dx in (s * 6 / 16 + narrow)..=(s * 11 / 16 - narrow) {
+            img.tint(x + dx + 1, y + s - 2, [0, 0, 0], 0.14);
+        }
+        img.piece_dither(p.role, p.color == Color::White, x, y - up, sq, fade == 1);
     }
     img
 }
@@ -204,7 +250,7 @@ mod tests {
     #[test]
     fn a_board_becomes_crisp_pixels() {
         let marks = Marks { cursor: Some(Square::E2), targets: vec![Square::E3, Square::D7], check: Some(Square::E8), ..Default::default() };
-        let img = board(&Board::default(), true, &marks, &crate::board::theme("verde"), [200, 100, 50], 700, 700, Some((Square::G1, Square::F3, 0.5)));
+        let img = board(&Board::default(), true, &marks, &crate::board::theme("verde"), [200, 100, 50], 700, 700, Some(Anim { m: crate::board::Motion { from: Square::G1, to: Square::F3, rook: None, taken: None }, t: 0.5 }));
         assert_eq!((img.w, img.h), (700, 700));
         // 128 pixels scaled 5 times, in blocks of 5×5
         let (ox, oy) = ((700 - 640) / 2, (700 - 640) / 2);
@@ -216,7 +262,8 @@ mod tests {
         let png = img.png();
         assert!(png.starts_with(b"\x89PNG"));
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
-        let placed = place(&png, 3, 5, 40, 20, 2);
-        assert!(placed.starts_with("\x1b[3;5H") && placed.contains("i=2,c=40,r=20,C=1,z=-1073741825"));
+        let sent = transmit(&png, 2);
+        assert!(sent.starts_with("\x1b_Ga=t,f=100,i=2,") && !sent.contains("a=p"), "sent, not shown");
+        assert_eq!(show(2, 3, 5, 40, 20), "\x1b[3;5H\x1b_Ga=p,i=2,c=40,r=20,C=1,z=-1073741825,q=2\x1b\\");
     }
 }

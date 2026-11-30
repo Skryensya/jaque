@@ -3,7 +3,7 @@
 // near, with a shadow under each. Two looks: color (half blocks, two pixels per cell, two rays per pixel so edges are
 // smooth, the drawn pieces rasterized at the size their depth gives them)
 // and ascii (the floor in . and :, the pieces as little ASCII figures filled with their colour).
-use crate::board::{piece_colors, Marks, Theme};
+use crate::board::{piece_colors, Anim, Marks, Theme};
 use crate::ui::{bgc, fgc, mix, Rgb, PREMOVE, RED, RESET, YELLOW};
 use shakmaty::{Board, Color, Piece, Role, Square};
 
@@ -42,6 +42,7 @@ const CENTER: V3 = V3(4.0, 0.0, 4.0);
 pub struct Camera {
     pub yaw: f64,   // degrees; 0 looks from white's side
     pub pitch: f64, // degrees above the board
+    pub zoom: f64,  // 1 fits the board; more comes closer
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,7 +100,7 @@ impl Proj {
                 }
             }
         }
-        let k = ((w as f64 - 2.0) / (x1 - x0)).min((h2 as f64 - 2.0) / (y1 - y0)).max(1.0);
+        let k = ((w as f64 - 2.0) / (x1 - x0)).min((h2 as f64 - 2.0) / (y1 - y0)).max(1.0) * cam.zoom;
         let (c, right, up, fwd) = basis(cam.yaw, cam.pitch);
         Proj { c, right, up, fwd, k, cx: w as f64 / 2.0 - k * (x0 + x1) / 2.0, cy: h2 as f64 / 2.0 + k * (y0 + y1) / 2.0, pitch: cam.pitch }
     }
@@ -200,11 +201,34 @@ fn square_color(sq: Square, lx: f64, lz: f64, board: &Board, marks: &Marks, them
     c
 }
 
-// A piece moving: from where to where, and how far along (0..1).
-pub type Slide = (Square, Square, f64);
 
 fn center_of(sq: Square) -> V3 {
     V3(sq.file() as u32 as f64 + 0.5, 0.0, sq.rank() as u32 as f64 + 0.5)
+}
+
+// Where every piece stands, with the move being shown in flight: the piece lifted along its way (a knight higher), the
+// rook gliding when castling, and what it takes still there until it is about to land.
+fn placed(scene: &Scene) -> Vec<(V3, Piece)> {
+    let mut out = vec![];
+    let along = |from: Square, to: Square, e: f64| center_of(from).add(center_of(to).sub(center_of(from)).mul(e));
+    for sq in Square::ALL {
+        let Some(p) = scene.board.piece_at(sq) else { continue };
+        let mut at = center_of(sq);
+        if let Some(a) = scene.slide {
+            if a.m.to == sq {
+                at = along(a.m.from, a.m.to, a.ease());
+                at.1 = a.lift() * if p.role == Role::Knight { 0.7 } else { 0.35 };
+            } else if let Some((rf, rt)) = a.m.rook.filter(|r| r.1 == sq) {
+                at = along(rf, rt, a.ease());
+                at.1 = a.lift() * 0.15;
+            }
+        }
+        out.push((at, p));
+    }
+    if let Some((sq, p)) = scene.slide.and_then(|a| a.m.taken.filter(|_| a.t < 0.7)) {
+        out.push((center_of(sq), p));
+    }
+    out
 }
 
 // Little ASCII figures: 5×4 when near, 3×2 with the piece's letter when far.
@@ -227,7 +251,7 @@ pub struct Scene<'a> {
     pub theme: &'a Theme,
     pub accent: Rgb,
     pub look: Look3,
-    pub slide: Option<Slide>,
+    pub slide: Option<Anim>,
     pub letter: &'a dyn Fn(Role) -> char,
     pub label: Rgb,
 }
@@ -306,22 +330,7 @@ pub fn draw(scene: &Scene, proj: &Proj, w: usize, h: usize) -> Vec<String> {
     }
 
     // the pieces, far to near
-    let mut pieces: Vec<(V3, Piece)> = vec![];
-    for sq in Square::ALL {
-        if let Some(p) = scene.board.piece_at(sq) {
-            let mut at = center_of(sq);
-            if let Some((from, to, t)) = scene.slide {
-                if to == sq {
-                    let e = 1.0 - (1.0 - t).powi(3);
-                    at = center_of(from).add(center_of(to).sub(center_of(from)).mul(e));
-                    if p.role == Role::Knight {
-                        at.1 = 0.5 * (std::f64::consts::PI * t).sin();
-                    }
-                }
-            }
-            pieces.push((at, p));
-        }
-    }
+    let mut pieces = placed(scene);
     let depth = |p: V3| p.sub(proj.c).dot(proj.fwd);
     pieces.sort_by(|a, b| depth(b.0).total_cmp(&depth(a.0)));
     for (at, piece) in pieces {
@@ -481,22 +490,7 @@ pub fn draw_image(scene: &Scene, proj: &Proj, w: usize, h: usize) -> crate::imag
             img.set(x as i64, y as i64, c);
         }
     }
-    let mut pieces: Vec<(V3, Piece)> = vec![];
-    for sq in Square::ALL {
-        if let Some(p) = scene.board.piece_at(sq) {
-            let mut at = center_of(sq);
-            if let Some((from, to, t)) = scene.slide {
-                if to == sq {
-                    let e = 1.0 - (1.0 - t).powi(3);
-                    at = center_of(from).add(center_of(to).sub(center_of(from)).mul(e));
-                    if p.role == Role::Knight {
-                        at.1 = 0.5 * (std::f64::consts::PI * t).sin();
-                    }
-                }
-            }
-            pieces.push((at, p));
-        }
-    }
+    let mut pieces = placed(scene);
     let depth = |p: V3| p.sub(proj.c).dot(proj.fwd);
     pieces.sort_by(|a, b| depth(b.0).total_cmp(&depth(a.0)));
     for (at, piece) in pieces {
@@ -555,8 +549,8 @@ mod tests {
         for look in [Look3::Color, Look3::Ascii] {
             for yaw in [0.0, 37.0, 90.0, 180.0, 300.0] {
                 for (w, h) in [(80, 30), (40, 14), (150, 50)] {
-                    let scene = Scene { board: &board, marks: &marks, theme: &t, accent: [200, 100, 50], look, slide: Some((Square::G1, Square::F3, 0.5)), letter: &letter, label: [128; 3] };
-                    let proj = Proj::new(Camera { yaw, pitch: 50.0 }, w, h * 2);
+                    let scene = Scene { board: &board, marks: &marks, theme: &t, accent: [200, 100, 50], look, slide: Some(Anim { m: crate::board::Motion { from: Square::G1, to: Square::F3, rook: None, taken: None }, t: 0.5 }), letter: &letter, label: [128; 3] };
+                    let proj = Proj::new(Camera { yaw, pitch: 50.0, zoom: 1.0 }, w, h * 2);
                     let rows = draw(&scene, &proj, w, h);
                     assert_eq!(rows.len(), h);
                     assert!(rows.iter().all(|r| width(&plain(r)) == w), "{look:?} {yaw} {w}x{h}");
@@ -567,13 +561,13 @@ mod tests {
 
     #[test]
     fn clicks_and_arrows_follow_the_camera() {
-        let proj = Proj::new(Camera { yaw: 0.0, pitch: 60.0 }, 100, 80);
+        let proj = Proj::new(Camera { yaw: 0.0, pitch: 60.0, zoom: 1.0 }, 100, 80);
         // higher on the screen is further up the board; the middle of the view is on it
         let rank = |y| proj.pick(50, y).map(|s| s.rank() as u32);
         assert!(rank(20).is_some());
         assert!(rank(10).unwrap() > rank(26).unwrap(), "{:?} {:?}", rank(10), rank(26));
         // from white's side up is towards rank 8; from black's, towards rank 1
-        assert_eq!(Proj::arrows(Camera { yaw: 0.0, pitch: 50.0 }), ((0, 1), (1, 0)));
-        assert_eq!(Proj::arrows(Camera { yaw: 180.0, pitch: 50.0 }), ((0, -1), (-1, 0)));
+        assert_eq!(Proj::arrows(Camera { yaw: 0.0, pitch: 50.0, zoom: 1.0 }), ((0, 1), (1, 0)));
+        assert_eq!(Proj::arrows(Camera { yaw: 180.0, pitch: 50.0, zoom: 1.0 }), ((0, -1), (-1, 0)));
     }
 }
