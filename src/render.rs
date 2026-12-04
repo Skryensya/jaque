@@ -1,7 +1,7 @@
 // The whole screen as one string, every row exactly as wide as the terminal: the tab bar, the view of the tab you
 // are on, the line of keys; then whatever goes over it (help, a question, a field, the wait for a game). Along the
 // way it records where things were drawn, so a click can find them.
-use crate::app::{clock_name, App, FieldFor, Login, Row, Tab, CLOCKS, SIDES};
+use crate::app::{clock_name, App, FieldFor, Login, Row, Tab, ACTIONS, CLOCKS, SEEKS, SIDES, TILES};
 use crate::board::{self, Look, Marks, Style};
 use crate::game::{self, Game, Notation};
 use crate::view3d::{self, Proj, Scene};
@@ -33,12 +33,28 @@ impl App {
         self.hits = Default::default();
         self.img_used = false;
         // the picture sent last frame is decoded by now: it goes on screen as the old one leaves, in one instant
+        // a picture covered by an opaque one a frame ago goes now, when the new one is surely on screen
+        if let Some(old) = self.img_trash.take() {
+            self.out.push(crate::image::delete(old));
+        }
         if let Some(p) = self.img_pending.take() {
             self.out.push(crate::image::show(p.id, p.row, p.col, p.cols, p.rows));
             if let Some((_, old)) = self.img {
-                self.out.push(crate::image::delete(old));
+                // under an opaque picture the old one cannot be seen: it stays a frame, in case the terminal is a
+                // moment late with the new one. Under one with holes (3D) it would show through, so it goes now.
+                if p.opaque {
+                    self.img_trash = Some(old);
+                } else {
+                    self.out.push(crate::image::delete(old));
+                }
             }
             self.img = Some((p.key, p.id));
+            // the move has landed in the picture now on screen: its sprites go in the same instant
+            if !p.still {
+                for (pid, id) in std::mem::take(&mut self.placed) {
+                    self.out.push(crate::image::unplace(id, pid));
+                }
+            }
         }
         let accent = self.accent();
         // before signing in there is nowhere to go: only the name
@@ -100,7 +116,6 @@ impl App {
             lines.push(format!("{}› {}{tail}\x1b[7m \x1b[27m", fgc(accent), fgc(strong())));
             match f.purpose {
                 FieldFor::Chat => lines.push(fg(soft(), &format!("{}/140 · lo lee tu rival", f.text.chars().count()))),
-                FieldFor::Friend => lines.push(fg(soft(), &format!("{} · {} · {}", clock_name(CLOCKS[self.clock]), SIDES[self.side].0, if self.rated { "con puntos" } else { "amistosa" }))),
                 FieldFor::Token => lines.push(fg(soft(), "lichess.org/account/oauth/token (permiso board:play)")),
             }
             lines.push(spaces(field_w));
@@ -109,6 +124,8 @@ impl App {
                 _ => f.label.to_string(),
             };
             ui::overlay(&mut body, &ui::modal(&title, &lines, &[], 0, false, accent, w.saturating_sub(4)), w);
+        } else if let Some(st) = &self.setup {
+            ui::overlay(&mut body, &self.setup_box(st, w), w);
         } else if let Some(wait) = &self.wait {
             let s = wait.since.elapsed().as_secs();
             let lines = vec![format!("{}{} {}", fgc(accent), spinner(wait.since), fg(txt(), &wait.what)), fg(soft(), &format!("  {}:{:02}", s / 60, s % 60))];
@@ -117,7 +134,10 @@ impl App {
 
         // a board picture not drawn this time goes, and so does one waiting to be shown
         if !self.img_used {
-            for id in self.img.take().map(|i| i.1).into_iter().chain(self.img_pending.take().map(|p| p.id)) {
+            for (pid, id) in std::mem::take(&mut self.placed) {
+                self.out.push(crate::image::unplace(id, pid));
+            }
+            for id in self.img.take().map(|i| i.1).into_iter().chain(self.img_pending.take().map(|p| p.id)).chain(self.img_trash.take()) {
                 self.out.push(crate::image::delete(id));
             }
         }
@@ -151,6 +171,9 @@ impl App {
         if self.field.is_some() {
             return vec![("⏎", "listo"), ("⌥⌫", "borrar"), ("Esc", "cancelar")];
         }
+        if let Some(st) = &self.setup {
+            return vec![("↑↓", "opción"), ("← →", "cambiar"), ("⏎", st.go()), ("Esc", "cerrar")];
+        }
         if self.api.is_none() {
             return match self.login {
                 Login::Idle => vec![("⏎", "entrar con Lichess"), ("t", "pegar un token"), ("q", "salir")],
@@ -162,11 +185,15 @@ impl App {
         }
         match self.tab {
             Tab::Home => {
-                let mut k = vec![("↑↓", "mover"), ("⏎", "elegir")];
-                match self.current_row() {
-                    Some(Row::Rated | Row::Clock | Row::Side | Row::Ai) => k.push(("← →", "cambiar")),
-                    Some(Row::Challenge(_)) => k.extend([("⏎", "aceptar"), ("x", "rechazar")]),
-                    _ => k.push(("← →", "columna")),
+                let mut k = vec![("←↑↓→", "mover")];
+                if self.col == 0 {
+                    k.push(("⏎", if self.sel[0] < SEEKS.len() { "buscar rival" } else { "abrir" }));
+                    k.extend([("c", "crear partida"), ("a", "retar a un amigo"), ("o", "ordenador"), ("p", if self.rated { "con puntos" } else { "amistosas" })]);
+                } else {
+                    match self.current_row() {
+                        Some(Row::Challenge(_)) => k.extend([("⏎", "aceptar"), ("x", "rechazar")]),
+                        _ => k.push(("⏎", "abrir")),
+                    }
                 }
                 k.extend([("r", "actualizar"), (TAB_KEYS[self.tabs().len().min(TAB_KEYS.len() - 1)], "pestañas"), ("?", "teclas"), ("q", "salir")]);
                 k
@@ -248,10 +275,54 @@ impl App {
                 if !self.entry.is_empty() {
                     return vec![("⏎", "jugar"), ("Tab", "completar"), ("Esc", "borrar")];
                 }
-                vec![("← →", "jugadas"), ("↑ ↓", "principio · final"), ("e4 Nf3", "jugar"), (":", "comandos"), ("^s", "motor"), ("^f", "girar"), ("^v", "vista"), ("< > + -", "cámara"), ("^o", "Lichess"), ("Esc", "volver"), ("?", "teclas")]
+                vec![("← →", "jugadas"), ("↑ ↓", "principio · final"), ("e4 Nf3", "jugar"), (":", "comandos"), ("^a", "análisis del ordenador"), ("^s", "motor"), ("^f", "girar"), ("^v", "vista"), ("< > + -", "cámara"), ("^o", "Lichess"), ("Esc", "volver"), ("?", "teclas")]
             }
-            Tab::Analysis => vec![("← →", "jugadas"), ("hjkl ⏎", "mover pieza"), ("/", "escribir"), ("s", "motor"), ("r", "volver a la partida"), ("f", "girar"), ("v", "vista"), ("< >", "cámara"), ("o", "Lichess"), ("Esc", "volver"), ("?", "teclas")],
+            Tab::Analysis => vec![("← →", "jugadas"), ("hjkl ⏎", "mover pieza"), ("/", "escribir"), ("a", "análisis del ordenador"), ("s", "motor"), ("r", "volver a la partida"), ("f", "girar"), ("v", "vista"), ("< >", "cámara"), ("o", "Lichess"), ("Esc", "volver"), ("?", "teclas")],
         }
+    }
+
+    // The dialog that sets up a game: its kind, its options, and the button that starts it (⏎ from anywhere).
+    fn setup_box(&self, st: &crate::app::Setup, w: usize) -> Vec<String> {
+        use crate::app::{SetupField, SetupKind};
+        let accent = self.accent();
+        let mut lines = vec![];
+        let fields = st.fields();
+        let width_in = 40;
+        for (r, f) in fields.iter().enumerate() {
+            let on = r == st.row.min(fields.len() - 1);
+            let value = |v: String| if on { format!("{}‹ {v} ›", fgc(accent)) } else { fg(txt(), &format!("  {v}")) };
+            let (label, shown) = match f {
+                SetupField::Kind => ("Modo", value(match st.kind { SetupKind::Seek => "Buscar rival", SetupKind::Ai => "Contra el ordenador", SetupKind::Friend => "Un amigo" }.into())),
+                SetupField::Name => {
+                    let text = if st.name.is_empty() && !on { fg(soft(), "  su nombre en Lichess") } else { format!("  {}{}", fg(strong(), &st.name), if on { "\x1b[7m \x1b[27m" } else { "" }) };
+                    ("Usuario", text)
+                }
+                SetupField::Clock if st.kind == SetupKind::Seek => {
+                    let (t, i) = SEEKS[self.seek_clock];
+                    ("Reloj", value(format!("{t}+{i} · {}", if t >= 25 { "clásica" } else { "rápida" })))
+                }
+                SetupField::Clock => {
+                    let (t, i) = CLOCKS[self.clock];
+                    let kind = match t * 60 + 40 * i { 0 => "sin límite", s if s < 480 => "relámpago", s if s < 1500 => "rápida", _ => "clásica" };
+                    ("Reloj", value(if t == 0 { "sin reloj".into() } else { format!("{t}+{i} · {kind}") }))
+                }
+                SetupField::Level => ("Nivel", value(format!("{} de 8", self.level))),
+                SetupField::Side => ("Juegas con", value(SIDES[self.side].0.into())),
+                SetupField::Rated => ("Con puntos", value((if self.rated { "sí" } else { "no, amistosa" }).into())),
+                SetupField::Go => continue,
+            };
+            let line = format!("{} {}{}", if on { fg(accent, "▌") } else { " ".into() }, fg(if on { strong() } else { soft() }, &cell(label, 12)), shown);
+            lines.push(if on { format!("{}{}", bgc(rib()), fit(&line, width_in).replace(RESET, &format!("{RESET}{}", bgc(rib())))) } else { fit(&line, width_in) });
+        }
+        lines.push(String::new());
+        let note = match st.kind {
+            SetupKind::Seek => "Te empareja Lichess con alguien de tu nivel.",
+            SetupKind::Ai => "Empieza al instante.",
+            SetupKind::Friend => "Le llega el desafío; empieza cuando acepte.",
+        };
+        lines.push(fg(soft(), note));
+        let on_go = st.field() == SetupField::Go;
+        ui::modal(st.title(), &lines, &[st.go().to_string()], if on_go { 0 } else { usize::MAX }, false, accent, w.saturating_sub(4))
     }
 
     // ── login ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -283,16 +354,9 @@ impl App {
 
     fn row_line(&self, row: &Row, selected: bool, focus: bool, inner: usize) -> String {
         let accent = self.accent();
-        let value = |v: String| if selected { fg(accent, &format!("‹ {v} ›")) } else { fg(soft(), &format!("  {v}  ")) };
         let (left, right) = match row {
             Row::Head(t) => return fg(soft(), &format!(" {}", bold(t))),
             Row::Info(t) => return fg(soft(), &format!("   {t}")),
-            Row::Seek(t, i) => (format!("{} {t}+{i}", if *t >= 25 { "Clásica " } else { "Rápida  " }), fg(soft(), if selected { "buscar rival  " } else { "" })),
-            Row::Rated => ("Con puntos".into(), value((if self.rated { "sí" } else { "no" }).into())),
-            Row::Clock => ("Reloj".into(), value(clock_name(CLOCKS[self.clock]))),
-            Row::Side => ("Juegas con".into(), value(SIDES[self.side].0.into())),
-            Row::Ai => ("Contra Stockfish".into(), value(format!("nivel {}", self.level))),
-            Row::Friend => ("Retar a un amigo…".into(), String::new()),
             Row::History => ("Historial de partidas".into(), fg(soft(), if selected { "analizarlas  " } else { "" })),
             Row::Board => ("Tablero de análisis".into(), fg(soft(), if selected { "con Stockfish  " } else { "" })),
             Row::Daily => {
@@ -363,16 +427,97 @@ impl App {
     fn home_view(&mut self, w: usize, h: usize) -> Vec<String> {
         let who = self.me.as_ref().map_or("Partidas".to_string(), |m| m.name.clone());
         if w >= 76 {
-            let lw = w / 2;
-            let left = self.home_pane(0, "Jugar", 0, 1, lw, h);
+            let lw = (w * 11 / 20).min(w - 34);
+            let left = self.quick_pane(0, 1, lw, h);
             let right = self.home_pane(1, &who, lw, 1, w - lw, h);
             left.into_iter().zip(right).map(|(a, b)| format!("{a}{b}")).collect()
         } else {
-            let lh = (self.rows(0).len() + 4).min(h.saturating_sub(7)).max(5);
-            let mut out = self.home_pane(0, "Jugar", 0, 1, w, lh);
+            let lh = (h * 3 / 5).max(12).min(h.saturating_sub(5));
+            let mut out = self.quick_pane(0, 1, w, lh);
             out.extend(self.home_pane(1, &who, 0, 1 + lh, w, h - lh));
             out
         }
+    }
+
+    // Inicio's left side: quick pairing tiles, three to a row, as on Lichess; then the games you set up yourself.
+    fn quick_pane(&mut self, x: usize, y: usize, w: usize, h: usize) -> Vec<String> {
+        let accent = self.accent();
+        let focus = self.col == 0;
+        let inner = w.saturating_sub(2);
+        let room = h.saturating_sub(2);
+        let sel = self.sel[0];
+        // tall tiles when there is room for them, flatter ones when not
+        let tile_h = if room >= 22 { 4 } else if room >= 15 { 2 } else { 1 };
+        let gap_rows = usize::from(tile_h > 1);
+        let tw = inner.saturating_sub(4) / 3;
+        let mut out: Vec<String> = vec![];
+        let rated = if self.rated { "con puntos" } else { "amistosas" };
+        out.push(ends(&fg(soft(), &bold(" Partida rápida")), &fg(soft(), &format!("{rated} · p cambia ")), inner));
+        if tile_h > 1 {
+            out.push(String::new());
+        }
+        let grid_rows = TILES.div_ceil(3);
+        for gr in 0..grid_rows {
+            let mut lines = vec![String::new(); tile_h];
+            for gc in 0..3 {
+                let i = gr * 3 + gc;
+                if i >= TILES {
+                    continue;
+                }
+                let (big, small) = match SEEKS.get(i) {
+                    Some(&(t, inc)) => (format!("{t}+{inc}"), if t >= 25 { "Clásica" } else { "Rápida" }.to_string()),
+                    None => ("A tu medida".to_string(), "elige todo".to_string()),
+                };
+                let on = focus && sel == i;
+                let (bg, fore, soft_fore) = if on { (accent, ui::on_accent(), ui::on_accent()) } else if sel == i { (ui::mix(rib(), accent, 0.25), strong(), soft()) } else { (rib(), txt(), soft()) };
+                let body: Vec<String> = match tile_h {
+                    4 => vec![String::new(), bold(&big), small.clone(), String::new()],
+                    2 => vec![bold(&big), small.clone()],
+                    _ if i >= SEEKS.len() => vec![bold(&big)],
+                    _ => vec![format!("{} {}", bold(&big), small)],
+                };
+                for (r, text) in body.iter().enumerate() {
+                    let color = if r == usize::from(tile_h == 4) || tile_h == 1 { fore } else { soft_fore };
+                    let cellt = center(&cut(&plain(text), tw), tw);
+                    let styled = if plain(text) != *text && (r == usize::from(tile_h == 4) || tile_h == 1) { bold(&cellt) } else { cellt };
+                    lines[r] += &format!("{}{}{}{RESET}{}", bgc(bg), fgc(color), styled, if gc < 2 { " " } else { "" });
+                }
+                for r in 0..tile_h {
+                    self.hits.rows.push((y + 1 + out.len() + r, x + 2 + gc * (tw + 1), x + 2 + gc * (tw + 1) + tw, 0, i));
+                }
+            }
+            for l in lines {
+                out.push(format!(" {l}"));
+            }
+            if gr + 1 < grid_rows {
+                for _ in 0..gap_rows {
+                    out.push(String::new());
+                }
+            }
+        }
+        out.push(String::new());
+        out.push(fg(soft(), &bold(" A tu medida")));
+        for (n, (name, what)) in ACTIONS.iter().enumerate() {
+            let i = TILES + n;
+            let selected = sel == i;
+            let what = match n {
+                2 => format!("Stockfish nivel {} · {}", self.level, clock_name(CLOCKS[self.clock])),
+                _ => what.to_string(),
+            };
+            let mark = if selected && focus { fg(accent, "▌") } else { " ".to_string() };
+            let left = if selected { format!("{}{}", fgc(strong()), name) } else { fg(txt(), name) };
+            let line = format!("{mark} {}", ends(&left, &fg(soft(), &format!("{what}  ")), inner.saturating_sub(2)));
+            self.hits.rows.push((y + 1 + out.len(), x, x + w, 0, i));
+            out.push(if selected { format!("{}{}", bgc(rib()), fit(&line, inner).replace(RESET, &format!("{RESET}{}", bgc(rib())))) } else { line });
+        }
+        let note = wrap("Lichess solo deja a las apps buscar rival en rápidas y clásicas; con un amigo o contra el ordenador también puedes jugar relámpago.", inner.saturating_sub(2));
+        if out.len() + 1 + note.len() <= room {
+            out.push(String::new());
+            out.extend(note.iter().map(|l| fg(gray(), &format!(" {l}"))));
+        }
+        out.truncate(room);
+        let color = if focus { accent } else { gray() };
+        pane("Jugar", if focus { accent } else { txt() }, &out, w, h, color)
     }
 
     // ── the game ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -445,8 +590,8 @@ impl App {
     // bottom, a piece sliding. Returns the frame's rows, whether the panel goes beside it, and how pieces are written.
     #[allow(clippy::too_many_arguments)]
     fn board_area(&mut self, shown: &shakmaty::Board, marks: &Marks, wb: bool, slide: Option<board::Anim>, title: &str, edge: Rgb, w: usize, h: usize) -> (Vec<String>, bool, Style) {
-        // as an image, a move goes in eight steps: each one is a picture to send
-        let slide = if self.images() { slide.map(|a| board::Anim { t: (a.t * 8.0).ceil() / 8.0, ..a }) } else { slide };
+        // as a picture, a move flies as sprites over a still picture of the board, at the screen's pace
+        let raw = slide.filter(|a| a.t < 1.0);
         let wanted = match self.cfg.get("pieces") {
             "símbolos" => Style::Symbol,
             "letras" => Style::Letter,
@@ -465,8 +610,11 @@ impl App {
             let n = self.notation();
             let letter = move |r: shakmaty::Role| game::letter(r, n);
             let theme = board::theme(self.cfg.get("board"));
-            let scene = Scene { board: shown, marks, theme: &theme, accent, look: if wanted == Style::Pixel { view3d::Look3::Color } else { view3d::Look3::Ascii }, slide, letter: &letter, label: soft() };
+            let look = if wanted == Style::Pixel { view3d::Look3::Color } else { view3d::Look3::Ascii };
+            let scene = Scene { board: shown, marks, theme: &theme, accent, look, slide, hide: None, letter: &letter, label: soft() };
             let rows = if let (true, Some((cw, ch))) = (self.images(), self.cell_px) {
+                // as a picture, a move flies as sprites over a picture of the board without it
+                let scene = Scene { slide: None, hide: raw.map(|a| a.m), ..scene };
                 // drawn small (about 320 pixels across) and scaled up in blocks: pixel art, and quick to move
                 let full = ((iw as f64 * cw) as usize, (ih as f64 * ch) as usize);
                 let scale = (full.0 / 320).max(2);
@@ -476,10 +624,23 @@ impl App {
                 for (x, y, c) in view3d::labels(&proj, pw, ph, iw, ih) {
                     rows[y][x] = fg(soft(), &c.to_string());
                 }
-                let key = image_key(&("3d", shown.to_string(), format!("{marks:?}"), self.cfg.get("board"), accent, (self.cam.yaw * 10.0).round() as i64, (self.cam.pitch * 10.0).round() as i64, slide.map(|a| a.key()), pw, ph, iw, ih));
+                let key = image_key(&("3d", shown.to_string(), format!("{marks:?}"), self.cfg.get("board"), accent, (self.cam.yaw * 10.0).round() as i64, (self.cam.pitch * 10.0).round() as i64, (self.cam.zoom * 100.0).round() as i64, raw.map(|a| a.m), (pw, ph, iw, ih)));
                 let mut images = (self.img, self.img_seq, self.img_pending.take());
-                show_image(&mut images, &mut self.out, &mut self.img_used, key, || view3d::draw_image(&scene, &proj, pw, ph).upscale(scale, full.0, full.1), 3, 2 + self.board_x0, iw, ih);
+                // whole blocks of pixels, on a backdrop that covers the whole view: opaque, so it swaps without a gap or a ghost
+                let (top, bottom) = ui::backdrop();
+                show_image(&mut images, &mut self.out, &mut self.img_used, key, true, raw.is_some(), || {
+                    let mut img = view3d::draw_image(&scene, &proj, pw, ph).upscale(scale, full.0, full.1);
+                    img.backdrop(top, bottom);
+                    img
+                }, 3, 2 + self.board_x0, iw, ih);
                 (self.img, self.img_seq, self.img_pending) = images;
+                if let Some(a) = raw {
+                    let (ox, oy) = ((full.0.saturating_sub(pw * scale)) / 2, (full.1.saturating_sub(ph * scale)) / 2);
+                    for (pid, p, left, top, n) in view3d::flying(shown, a, &proj) {
+                        let (x, y) = (ox as f64 + left * scale as f64, oy as f64 + top * scale as f64);
+                        self.put_sprite(pid, p, n, scale, x, y, 3, 2 + self.board_x0, (cw, ch));
+                    }
+                }
                 self.hits.board3d = Some((1 + self.board_x0, 2, proj, pw as f64 / iw as f64, ph as f64 / ih as f64));
                 rows.into_iter().map(|r| r.concat()).collect()
             } else {
@@ -520,14 +681,86 @@ impl App {
             if let Some((cw, ch)) = image {
                 let (bw_px, bh_px) = ((8.0 * sw as f64 * cw) as usize, (8.0 * sh as f64 * ch) as usize);
                 let theme = board::theme(self.cfg.get("board"));
-                let key = image_key(&("flat", shown.to_string(), format!("{marks:?}"), wb, self.cfg.get("board"), accent, sw, sh, slide.map(|a| a.key()), (lpad, tpad, bw_px, bh_px)));
-                let col = 2 + self.board_x0 + lpad + if coords { 2 } else { 0 };
+                // while a move flies, the board under it stays the same picture: only the sprites move
+                let fly = raw;
+                let key = image_key(&("flat", shown.to_string(), format!("{marks:?}"), wb, self.cfg.get("board"), accent, sw, sh, fly.map(|a| a.m), (lpad, tpad, bw_px, bh_px)));
+                let (row, col) = (3 + tpad, 2 + self.board_x0 + lpad + if coords { 2 } else { 0 });
                 let mut images = (self.img, self.img_seq, self.img_pending.take());
-                show_image(&mut images, &mut self.out, &mut self.img_used, key, || crate::image::board(shown, wb, marks, &theme, accent, bw_px, bh_px, slide), 3 + tpad, col, 8 * sw, 8 * sh);
+                show_image(&mut images, &mut self.out, &mut self.img_used, key, true, fly.is_some(), || match fly {
+                    Some(a) => crate::image::board_still(shown, wb, marks, &theme, accent, bw_px, bh_px, a.m),
+                    None => crate::image::board(shown, wb, marks, &theme, accent, bw_px, bh_px, None),
+                }, row, col, 8 * sw, 8 * sh);
                 (self.img, self.img_seq, self.img_pending) = images;
+                if let Some(a) = fly {
+                    self.fly(shown, wb, a, row, col, sw, sh, (cw, ch));
+                }
             }
             (frame(&title, txt(), &inner, frame_w, edge), beside, style)
         }
+    }
+
+    // The pieces of a move in flight, as sprites placed over the still board: the piece (and the rook, castling),
+    // eased along and lifted. Each sprite is sent once; moving it only says where.
+    fn fly(&mut self, shown: &shakmaty::Board, wb: bool, a: board::Anim, row: usize, col: usize, sw: usize, sh: usize, (cw, ch): (f64, f64)) {
+        let (sqw, sqh) = (sw as f64 * cw, sh as f64 * ch);
+        let at = |q: shakmaty::Square| -> (f64, f64) {
+            let (f, r) = (q.file() as usize as f64, q.rank() as usize as f64);
+            if wb { (f * sqw, (7.0 - r) * sqh) } else { ((7.0 - f) * sqw, r * sqh) }
+        };
+        let lerp = |p: (f64, f64), q: (f64, f64), e: f64| (p.0 + (q.0 - p.0) * e, p.1 + (q.1 - p.1) * e);
+        let mut flying = vec![];
+        if let Some(p) = shown.piece_at(a.m.to) {
+            let (x, y) = lerp(at(a.m.from), at(a.m.to), a.ease());
+            let up = a.lift() * sqh * if p.role == shakmaty::Role::Knight { 0.32 } else { 0.2 };
+            flying.push((1u32, p, x, y - up));
+        }
+        if let Some((rf, rt)) = a.m.rook {
+            if let Some(p) = shown.piece_at(rt) {
+                let (x, y) = lerp(at(rf), at(rt), a.ease());
+                flying.push((2, p, x, y - a.lift() * sqh * 0.08));
+            }
+        }
+        // the piece's own pixels, in the same whole blocks as the board's
+        // as image::board draws it: 16 pixels a square from a board of 256 on, in whole blocks of k
+        let (bw, bh) = ((8.0 * sqw) as usize, (8.0 * sqh) as usize);
+        let sq = if bw.min(bh) >= 256 { 16 } else { 8 };
+        let k = ((bw / 8) / sq).min((bh / 8) / sq).max(1);
+        let pad = ((sqw - (k * sq) as f64) / 2.0, (sqh - (k * sq) as f64) / 2.0);
+        for (pid, p, x, y) in flying {
+            self.put_sprite(pid, p, sq, k, x + pad.0, y + pad.1, row, col, (cw, ch));
+        }
+    }
+
+    // Puts a piece's sprite (n pixels of art, each one k×k on screen) with its top-left at (x, y) pixels from the
+    // top-left of the cell (row, col). The sprite is sent once per size; after that only where it goes.
+    fn put_sprite(&mut self, pid: u32, p: shakmaty::Piece, n: usize, k: usize, x: f64, y: f64, row: usize, col: usize, (cw, ch): (f64, f64)) {
+        let white = p.color == shakmaty::Color::White;
+        let side = n * k;
+        // over whole cells (the terminal scales a picture to the cells it is given), the piece at its top-left
+        let (cols, rows) = ((side as f64 / cw).ceil().max(1.0) as usize, (side as f64 / ch).ceil().max(1.0) as usize);
+        let id = match self.sprites.get(&(p.role, white, (n, k))) {
+            Some(id) => *id,
+            None => {
+                let id = 5000 + self.sprites.len() as u32;
+                let canvas = ((cols as f64 * cw).round() as usize, (rows as f64 * ch).round() as usize);
+                self.out.push(crate::image::transmit(&crate::image::sprite_art(p.role, white, n, k, canvas.0, canvas.1).png(), id));
+                self.sprites.insert((p.role, white, (n, k)), id);
+                id
+            }
+        };
+        // a different piece (or size) in the same place: the old one goes
+        if let Some(old) = self.placed.iter().position(|(q, i)| *q == pid && *i != id) {
+            let (q, i) = self.placed.remove(old);
+            self.out.push(crate::image::unplace(i, q));
+        }
+        if !self.placed.contains(&(pid, id)) {
+            self.placed.push((pid, id));
+        }
+        // a cell and the pixels into it (a lifted piece may rise above where the picture starts)
+        let (x, y) = ((x + (col - 1) as f64 * cw).max(0.0), (y + (row - 1) as f64 * ch).max(0.0));
+        let (dc, dr) = ((x / cw).floor(), (y / ch).floor());
+        let (ox, oy) = ((x - dc * cw).round() as usize, (y - dr * ch).round() as usize);
+        self.out.push(crate::image::place(id, pid, 1 + dr as usize, 1 + dc as usize, ox.min(cw as usize - 1), oy.min(ch as usize - 1), cols, rows));
     }
 
     // Beside the board: the player on top and their clock, the moves, what is going on, the move you are typing,
@@ -751,7 +984,11 @@ impl App {
             },
             check: pos.is_check().then(|| pos.board().king_of(pos.turn())).flatten(),
         };
-        let share = a.lines.first().filter(|_| a.engine_on).map_or(0.5, |l| l.score.white_share());
+        let reviewed = a.review.as_ref().filter(|r| r.covers(&a.moves, a.ply)).and_then(|r| r.evals.get(a.ply).cloned().flatten());
+        let share = match a.lines.first().filter(|_| a.engine_on) {
+            Some(l) => l.score.white_share(),
+            None => reviewed.map_or(0.5, |s| s.white_share()),
+        };
         let wb = a.white_bottom;
         let title = if a.puzzle.is_some() { a.title.clone() } else { format!("Análisis · {}", a.title) };
         let shown = pos.board().clone();
@@ -797,43 +1034,62 @@ impl App {
         let inner = w.saturating_sub(2);
         let mut out = vec![fg(strong(), &bold(&format!(" {}", cut(&a.title, inner.saturating_sub(1))))), fg(soft(), &format!(" {}", cut(&a.sub, inner.saturating_sub(1))))];
         out.push(String::new());
-        // the evaluation, big when there is room
-        let score = a.lines.first().map(|l| l.score.clone());
+        // the evaluation, big when there is room: the engine's while it is on, else the computer's analysis
+        let solving = a.puzzle.as_ref().is_some_and(|r| !r.done);
+        let live = a.engine_on && !solving;
+        let review = a.review.as_ref().filter(|r| r.covers(&a.moves, a.ply));
+        let (score, source) = if live {
+            (a.lines.first().map(|l| l.score.clone()), format!("{} · profundidad {}", a.source, a.depth))
+        } else {
+            (review.and_then(|r| r.evals.get(a.ply).cloned().flatten()), review.map_or(String::new(), |r| r.source.clone()))
+        };
         let text = score.as_ref().map_or("…".to_string(), |s| s.text());
         let tone = match &score {
             Some(s) if s.white_share() > 0.55 => strong(),
             Some(s) if s.white_share() < 0.45 => soft(),
             _ => txt(),
         };
+        let typed = self.entry_active();
+        let (s_key, a_key) = if typed { ("^s", "^a") } else { ("s", "a") };
         // the evaluation keeps its height whether it is there yet, thinking or off
-        let big = h >= 26 && inner >= 24;
+        let big = h >= 26 && inner >= 24 && a.puzzle.is_none();
         if let Some(r) = &a.puzzle {
             out.extend(self.puzzle_block(r, a, inner));
         }
-        let mut eval: Vec<String> = if a.puzzle.as_ref().is_some_and(|r| !r.done) {
+        let mut eval: Vec<String> = if solving {
             vec![fg(soft(), " motor apagado hasta resolverlo")]
-        } else if !a.engine_on {
-            vec![fg(soft(), " motor apagado · ^s lo enciende")]
-        } else if big && score.is_some() && a.puzzle.is_none() {
+        } else if score.is_some() && big {
             let mut rows: Vec<String> = big_digits(&text).iter().map(|d| format!("  {}", fg(tone, d))).collect();
-            rows.push(fg(soft(), &format!("  {} · profundidad {}", cut(&a.source, inner.saturating_sub(20)), a.depth)));
+            rows.push(fg(soft(), &format!("  {}", cut(&source, inner.saturating_sub(3)))));
             rows
         } else if score.is_some() {
-            vec![format!(" {}  {}", fg(tone, &bold(&text)), fg(soft(), &cut(&format!("{} · prof. {}", a.source, a.depth), inner.saturating_sub(10))))]
-        } else {
+            vec![format!(" {}  {}", fg(tone, &bold(&text)), fg(soft(), &cut(&source, inner.saturating_sub(10))))]
+        } else if live {
             vec![fg(soft(), &format!(" {} pensando… {}", spinner_now(), cut(&a.source, inner.saturating_sub(14))))]
+        } else {
+            vec![fg(soft(), &cut(&format!(" motor apagado · {s_key} lo enciende"), inner))]
         };
-        eval.resize(if big && a.puzzle.is_none() { 4 } else { 1 }, String::new());
+        eval.resize(if big { 4 } else { 1 }, String::new());
         out.extend(eval);
-        // the engine's lines: always three rows (one on a puzzle)
-        for i in 0..if a.puzzle.is_some() { 1 } else { 3 } {
-            out.push(match a.lines.get(i).filter(|_| a.engine_on) {
-                Some(l) => {
-                    let moves: Vec<String> = l.sans.iter().map(|s| game::show(s, n)).collect();
-                    format!(" {} {}", fg(accent, &cell(&l.score.text(), 6)), fg(txt(), &cut(&moves.join(" "), inner.saturating_sub(9))))
-                }
-                None => String::new(),
-            });
+        // three rows (one on a puzzle): the engine's lines, or the analysis of the game, or how to ask for it
+        let rows_n = if a.puzzle.is_some() { 1 } else { 3 };
+        let mut lines: Vec<String> = vec![];
+        if live {
+            for l in a.lines.iter().take(rows_n) {
+                let moves: Vec<String> = l.sans.iter().map(|s| game::show(s, n)).collect();
+                lines.push(format!(" {} {}", fg(accent, &cell(&l.score.text(), 6)), fg(txt(), &cut(&moves.join(" "), inner.saturating_sub(9)))));
+            }
+        } else if let Some(r) = &a.review {
+            lines.extend(self.review_rows(r, a, inner).into_iter().take(rows_n.max(3)));
+        } else if a.puzzle.as_ref().is_none_or(|p| p.done) && !a.moves.is_empty() {
+            lines.push(fg(soft(), &cut(&format!(" {a_key} análisis del ordenador, como en Lichess"), inner)));
+        }
+        lines.resize(if a.review.is_some() && !live { 3 } else { rows_n }, String::new());
+        out.extend(lines);
+        // how the game went, when it has been analysed and there is room
+        if let Some(r) = a.review.as_ref().filter(|_| h >= 34) {
+            out.push(String::new());
+            out.extend(chart(r, a.ply, inner.saturating_sub(2), accent).into_iter().map(|l| format!(" {l}")));
         }
         out.push(fg(gray(), &"─".repeat(inner)));
         let mut tail: Vec<String> = vec![];
@@ -858,7 +1114,11 @@ impl App {
         }
         let room = h.saturating_sub(2 + out.len() + tail.len());
         let sans: Vec<String> = a.sans.iter().map(|s| game::show(s, n)).collect();
-        out.extend(move_rows(&sans, a.start_turn() == Color::Black, a.first_number(), a.ply, inner, room, accent));
+        let glyphs: Vec<Option<crate::review::Judgment>> = match &a.review {
+            Some(r) => (0..a.moves.len()).map(|i| r.judgments.get(i).copied().flatten().filter(|_| r.covers(&a.moves, i + 1))).collect(),
+            None => vec![],
+        };
+        out.extend(move_rows(&sans, &glyphs, a.start_turn() == Color::Black, a.first_number(), a.ply, inner, room, accent));
         while out.len() + tail.len() < h.saturating_sub(2) {
             out.push(String::new());
         }
@@ -871,6 +1131,36 @@ impl App {
             _ => format!("Jugada {} de {}", a.ply, a.moves.len()),
         };
         pane(&title, txt(), &out, w, h, gray())
+    }
+
+    // The computer's analysis in three rows: each player's accuracy and mistakes, then what is said of the move just
+    // played (or how far it has got).
+    fn review_rows(&self, r: &crate::review::Review, a: &crate::analysis::Analysis, inner: usize) -> Vec<String> {
+        use crate::review::Judgment;
+        let (wname, bname) = a.title.split_once(" vs ").map_or(("Blancas".to_string(), "Negras".to_string()), |(w, b)| (w.to_string(), b.to_string()));
+        let player = |dot: &str, name: &str, side: &crate::review::Side| {
+            let acc = side.accuracy.map_or("  ·".to_string(), |x| format!("{x}%"));
+            let count = |j: Judgment, n: usize| format!("{}{} {n}{RESET}", fgc(if n > 0 { j.color() } else { gray() }), j.glyph());
+            let counts = format!("{}  {}  {}", count(Judgment::Inaccuracy, side.inaccuracies), count(Judgment::Mistake, side.mistakes), count(Judgment::Blunder, side.blunders));
+            let name_w = inner.saturating_sub(4 + 5 + 2 + 15);
+            format!(" {dot} {}{}{}  {counts}", fg(txt(), &cell(&cut(name, name_w), name_w)), fg(strong(), &cell(&format!("{acc:>4}"), 5)), "")
+        };
+        let mut rows = vec![player("○", &wname, &r.white), player("●", &bname, &r.black)];
+        let i = a.ply.checked_sub(1);
+        let said = i.filter(|&i| r.covers(&a.moves, i + 1)).and_then(|i| Some((i, r.comment(i)?, r.judgments[i]?)));
+        rows.push(if r.running() {
+            let (done, all) = (r.done(), r.total());
+            let bar_w = inner.saturating_sub(26).min(20);
+            let filled = done * bar_w / all.max(1);
+            format!(" {} {} {}{}", fg(self.accent(), &spinner_now().to_string()), fg(soft(), &format!("analizando {done}/{all}")), fg(self.accent(), &"▰".repeat(filled)), fg(gray(), &"▱".repeat(bar_w - filled)))
+        } else if let Some((i, comment, j)) = said {
+            let san = game::show(&a.sans[i], self.notation());
+            fg(j.color(), &cut(&format!(" {san}{} {comment}", j.glyph()), inner))
+        } else {
+            let acpl = |s: &crate::review::Side| s.acpl.map_or("·".to_string(), |x| x.to_string());
+            fg(soft(), &cut(&format!(" pérdida media: {} · {} centipeones", acpl(&r.white), acpl(&r.black)), inner))
+        });
+        rows
     }
 
     // What a puzzle says, always seven rows: how it is going, your moves so far, how hard, its themes, its game.
@@ -1020,7 +1310,7 @@ fn image_key(what: &impl std::hash::Hash) -> u64 {
 
 // Sends a new picture of the board when what it shows changed; it is shown on the next frame (see render).
 #[allow(clippy::too_many_arguments)]
-fn show_image(state: &mut (Option<(u64, u32)>, u32, Option<crate::image::Pending>), out: &mut Vec<String>, used: &mut bool, key: u64, draw: impl FnOnce() -> crate::image::Img, row: usize, col: usize, cols: usize, rows: usize) {
+fn show_image(state: &mut (Option<(u64, u32)>, u32, Option<crate::image::Pending>), out: &mut Vec<String>, used: &mut bool, key: u64, opaque: bool, still: bool, draw: impl FnOnce() -> crate::image::Img, row: usize, col: usize, cols: usize, rows: usize) {
     *used = true;
     let (shown, seq, pending) = state;
     if pending.map(|p| p.key).or(shown.map(|s| s.0)) == Some(key) {
@@ -1033,7 +1323,7 @@ fn show_image(state: &mut (Option<(u64, u32)>, u32, Option<crate::image::Pending
     if let Some(old) = pending.take() {
         out.push(crate::image::delete(old.id)); // overtaken before it was shown
     }
-    *pending = Some(crate::image::Pending { key, id, row, col, cols, rows });
+    *pending = Some(crate::image::Pending { key, opaque, still, id, row, col, cols, rows });
 }
 
 fn spinner_now() -> char {
@@ -1057,10 +1347,10 @@ fn moves_list(g: &Game, w: usize, room: usize, accent: Rgb, n: Notation) -> Vec<
     if let Some(p) = &g.pending {
         sans.push(game::show(&p.san, n));
     }
-    move_rows(&sans, g.positions[0].turn() == Color::Black, g.positions[0].fullmoves().get() as usize, g.shown_ply(), w, room, accent)
+    move_rows(&sans, &[], g.positions[0].turn() == Color::Black, g.positions[0].fullmoves().get() as usize, g.shown_ply(), w, room, accent)
 }
 // Moves in pairs from any start (black first, a move number), the one at `ply` lit.
-fn move_rows(sans: &[String], black_first: bool, first_number: usize, ply: usize, w: usize, room: usize, accent: Rgb) -> Vec<String> {
+fn move_rows(sans: &[String], glyphs: &[Option<crate::review::Judgment>], black_first: bool, first_number: usize, ply: usize, w: usize, room: usize, accent: Rgb) -> Vec<String> {
     let mut cells: Vec<Option<String>> = sans.iter().cloned().map(Some).collect();
     if black_first {
         cells.insert(0, None);
@@ -1073,8 +1363,13 @@ fn move_rows(sans: &[String], black_first: bool, first_number: usize, ply: usize
             let cell = |k: usize| -> String {
                 let index = n * 2 + k;
                 let san = pair.get(k).cloned().flatten().unwrap_or_else(|| if k == 0 && pair.len() > 1 { "…".into() } else { String::new() });
-                let text = format!(" {san:<8}");
-                if index + 1 == shown { format!("{}{}{text}{RESET}", bgc(rib()), fgc(accent)) } else { fg(txt(), &text) }
+                // the computer's judgment after the move, in Lichess's colours
+                let j = index.checked_sub(usize::from(black_first)).and_then(|i| glyphs.get(i).copied().flatten());
+                let glyph = j.map_or(String::new(), |j| j.glyph().to_string());
+                let pad = spaces(8usize.saturating_sub(width(&san) + glyph.len()));
+                let (lead, base) = if index + 1 == shown { (format!("{}{}", bgc(rib()), fgc(accent)), format!("{}{}", bgc(rib()), fgc(accent))) } else { (fgc(txt()), fgc(txt())) };
+                let mark = j.map_or(String::new(), |j| format!("{}{}{base}", fgc(j.color()), bold(&glyph)));
+                format!("{lead} {san}{mark}{pad}{RESET}")
             };
             format!("{} {}{}", fg(soft(), &format!("{:>4}.", first_number + n)), cell(0), cell(1))
         })
@@ -1089,6 +1384,33 @@ fn move_rows(sans: &[String], black_first: bool, first_number: usize, ply: usize
         out.push(fg(soft(), "  todavía no hay jugadas"));
     }
     out
+}
+
+// How the game went: white's share of the advantage, position by position, three rows tall in eighths of a row;
+// the position on the board in the accent.
+fn chart(r: &crate::review::Review, ply: usize, w: usize, accent: Rgb) -> Vec<String> {
+    const LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let total = r.evals.len();
+    let column = |c: usize| if w <= 1 || total <= 1 { 0 } else { (c * (total - 1) + (w - 1) / 2) / (w - 1) };
+    let here = (0..w).min_by_key(|&c| column(c).abs_diff(ply)).unwrap_or(0);
+    (0..3)
+        .map(|row| {
+            let floor = (2 - row) * 8;
+            let mut line = String::new();
+            for c in 0..w {
+                let Some(score) = r.evals.get(column(c)).cloned().flatten() else {
+                    line.push_str(&format!("{}{}", bgc([40, 40, 46]), ' '));
+                    continue;
+                };
+                let level = (score.white_share() * 24.0).round() as usize;
+                let fill = level.saturating_sub(floor).min(8);
+                let fore = if c == here { accent } else { [226, 226, 220] };
+                let back = if c == here { ui::mix(accent, [40, 40, 46], 0.6) } else { [40, 40, 46] };
+                line.push_str(&format!("{}{}{}", fgc(fore), bgc(back), LEVELS[fill]));
+            }
+            format!("{line}{RESET}")
+        })
+        .collect()
 }
 
 // A clock in digits three rows tall, drawn with half blocks.
@@ -1147,8 +1469,10 @@ fn help_lines() -> Vec<String> {
         k("Cmd Shift R", "reiniciar jaque, de vuelta en esta pestaña"),
         String::new(),
         bold("Inicio"),
-        k("↑ ↓ ⏎", "elegir: buscar rival, jugar, abrir, aceptar"),
-        k("← →", "cambiar un valor, o de columna"),
+        k("←↑↓→ ⏎", "partida rápida: un reloj y a buscar rival"),
+        k("c · a · o", "crear partida · retar a un amigo · contra el ordenador"),
+        k("", "en el diálogo: ↑↓ opción, ← → cambiar, ⏎ empieza"),
+        k("p", "partidas rápidas con puntos o amistosas"),
         k("x · r · n", "rechazar un desafío · actualizar · otra igual"),
         String::new(),
         bold("Partida, con notación (Config → Entrada)"),
@@ -1172,7 +1496,10 @@ fn help_lines() -> Vec<String> {
         k("↑ ↓ ⏎", "elegir una partida y abrirla en el análisis"),
         k("← → · ↑ ↓", "jugada a jugada · principio, final"),
         k("e4 · clic", "una jugada tuya, para cualquier lado"),
-        k("^s · s", "Stockfish encendido o apagado"),
+        k("^s · s", "el motor en vivo: apagado hasta que lo enciendes"),
+        k("^a · a", "análisis del ordenador: cada jugada juzgada como en"),
+        k("", "Lichess (?! imprecisión · ? error · ?? error grave),"),
+        k("", "la mejor jugada, la precisión y la pérdida media"),
         k(":volver · r", "de tu línea a la partida"),
         k(":fen …", "analizar una posición"),
         k("a · ^y", "al terminar una partida: analizarla"),
@@ -1228,6 +1555,14 @@ mod tests {
                 exact(&mut a, w, h);
             }
         }
+        a.tab = Tab::Home;
+        for kind in [crate::app::SetupKind::Seek, crate::app::SetupKind::Ai, crate::app::SetupKind::Friend] {
+            a.open_setup(kind);
+            for (w, h) in SIZES {
+                exact(&mut a, w, h);
+            }
+        }
+        a.setup = None;
         a.chat = vec![
             crate::app::ChatLine { user: "Rival".into(), text: "hola! buena suerte, que sea una partida larga y bonita de verdad".into(), mine: false, system: false },
             crate::app::ChatLine { user: "Yo".into(), text: "igualmente".into(), mine: true, system: false },
@@ -1264,6 +1599,28 @@ mod tests {
             for (w, h) in SIZES {
                 exact(&mut a, w, h);
             }
+        }
+        // the computer's analysis, half done and done
+        {
+            let an = a.analysis.as_mut().unwrap();
+            let mut r = crate::review::Review::new(an.moves.clone(), an.sans.clone(), shakmaty::Color::White, "Stockfish".into());
+            r.set(0, crate::analysis::Score::Cp(20), Some("e4".into()));
+            r.set(1, crate::analysis::Score::Cp(-200), Some("d4".into()));
+            an.review = Some(r);
+        }
+        for h in [30, 44] {
+            exact(&mut a, 130, h);
+            exact(&mut a, 60, h);
+        }
+        {
+            let an = a.analysis.as_mut().unwrap();
+            let r = an.review.as_mut().unwrap();
+            for i in 0..r.total() {
+                r.set(i, crate::analysis::Score::Cp(if i % 3 == 0 { -300 } else { 40 }), Some("Nf3".into()));
+            }
+        }
+        for (w, h) in SIZES {
+            exact(&mut a, w, h);
         }
         // a puzzle, being solved and solved
         a.daily = Some(crate::puzzle::tests::daily());
@@ -1315,11 +1672,49 @@ mod tests {
         a.selected = Some(shakmaty::Square::G1);
         let f3 = frame(&mut a);
         assert!(has(&f3, "a=t,f=100,i=3") && !has(&f3, "a=d"), "the old one still shows");
+        // the new one goes on top (it covers everything: the floor behind the board too); the old one leaves a frame
+        // later, so whenever the terminal gets to the new one, something is there
         let f4 = frame(&mut a);
-        let (shown, gone) = (f4.iter().position(|o| o.contains("a=p,i=3")), f4.iter().position(|o| o.contains("a=d,d=I,i=2")));
-        assert!(shown.is_some() && gone.is_some() && shown < gone, "the new one in, then the old one out, in the same frame: {f4:?}");
+        assert!(has(&f4, "a=p,i=3") && !has(&f4, "a=d"), "{f4:?}");
+        let f5 = frame(&mut a);
+        assert!(has(&f5, "a=d,d=I,i=2") && !has(&f5, "a=p"), "{f5:?}");
         // nothing changes: nothing is sent
         assert!(!has(&frame(&mut a), "_G"));
+    }
+
+    #[test]
+    fn a_move_flies_as_a_sprite_over_a_still_board() {
+        let mut a = app();
+        a.api = Some(crate::lichess::Api::new("x"));
+        a.game = Some(crate::game::sample("e2e4 e7e5 g1f3", "started"));
+        a.tab = Tab::Game;
+        a.cfg.set_raw("graphics", "imagen");
+        a.cfg.set_raw("view", "plana");
+        a.cell_px = Some((8.0, 16.0));
+        let frame = |a: &mut App| {
+            a.render(120, 40);
+            a.out.drain(..).collect::<Vec<String>>()
+        };
+        let has = |f: &[String], s: &str| f.iter().any(|o| o.contains(s));
+        frame(&mut a);
+        frame(&mut a);
+        // Nf3 flies: the board without it is sent once, the knight once, then only moved
+        let m = a.game.as_ref().unwrap().last_motion().unwrap();
+        a.slide = Some((m, std::time::Instant::now()));
+        let f1 = frame(&mut a);
+        assert!(has(&f1, "a=t,f=100,i=5000") && has(&f1, "a=p,i=5000,p=1,"), "the knight sent and placed: {f1:?}");
+        for _ in 0..5 {
+            let f = frame(&mut a);
+            assert!(!f.iter().any(|o| o.contains("a=t,")), "nothing sent again");
+            assert!(!has(&f, "d=i,i=5000"), "the knight stays in flight");
+        }
+        // it lands: the whole board is sent; the knight stays until that board is on screen, then goes with it
+        a.slide = Some((m, std::time::Instant::now() - std::time::Duration::from_secs(1)));
+        let f = frame(&mut a);
+        assert!(has(&f, "a=t,f=100") && !has(&f, "d=i,i=5000"), "{f:?}");
+        let f = frame(&mut a);
+        let (shown, gone) = (f.iter().position(|o| o.contains("a=p,i=") && !o.contains("p=1,")), f.iter().position(|o| o.contains("d=i,i=5000,p=1")));
+        assert!(shown.is_some() && gone.is_some() && shown < gone, "{f:?}");
     }
 
     #[test]
@@ -1336,6 +1731,32 @@ mod dump {
     use crate::app::{App, Tab};
     use crate::store::Config;
 
+    // Our own PNGs back into pixels (filter 0, RGBA), for the dump to compose what the terminal would show.
+    fn decode_png(png: &[u8]) -> (Vec<[u8; 4]>, usize, usize) {
+        use std::io::Read;
+        let (mut i, mut w, mut h, mut idat) = (8, 0, 0, vec![]);
+        while i + 8 <= png.len() {
+            let len = u32::from_be_bytes(png[i..i + 4].try_into().unwrap()) as usize;
+            let kind = &png[i + 4..i + 8];
+            let body = &png[i + 8..i + 8 + len];
+            if kind == b"IHDR" {
+                w = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+                h = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+            } else if kind == b"IDAT" {
+                idat.extend_from_slice(body);
+            }
+            i += 12 + len;
+        }
+        let mut raw = vec![];
+        flate2::read::ZlibDecoder::new(&idat[..]).read_to_end(&mut raw).unwrap();
+        let mut px = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let row = &raw[y * (w * 4 + 1) + 1..(y + 1) * (w * 4 + 1)];
+            px.extend(row.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]));
+        }
+        (px, w, h)
+    }
+
     #[test]
     #[ignore]
     fn dump() {
@@ -1349,6 +1770,13 @@ mod dump {
         a.playing = vec![crate::lichess::Ongoing { id: "x".into(), opponent: "magnus_fan".into(), rating: Some(1550), my_turn: true, white: true, speed: "Rápida".into(), seconds_left: Some(431) }];
         a.challenges = vec![crate::lichess::Challenge { id: "c".into(), from: "amiga".into(), rating: Some(1480), clock: "10+5".into(), rated: false, variant: "standard".into() }];
         save(&mut a, "home", 110, 30);
+        save(&mut a, "home-big", 140, 44);
+        save(&mut a, "home-small", 70, 30);
+        a.open_setup(crate::app::SetupKind::Friend);
+        save(&mut a, "setup-friend", 110, 30);
+        a.open_setup(crate::app::SetupKind::Ai);
+        save(&mut a, "setup-ai", 110, 30);
+        a.setup = None;
         let mut g = crate::game::sample("e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 d2d3 f8c5 c2c3 d7d6 e1g1 a7a6 b1d2 c8g4", "started");
         g.draw_offer = Some(shakmaty::Color::Black);
         a.game = Some(g);
@@ -1389,6 +1817,19 @@ mod dump {
         a.analysis = Some(an);
         a.tab = Tab::Analysis;
         save(&mut a, "analysis", 130, 44);
+        {
+            let an = a.analysis.as_mut().unwrap();
+            an.engine_on = false;
+            let mut r = crate::review::Review::new(an.moves.clone(), an.sans.clone(), shakmaty::Color::White, "Stockfish · profundidad 16".into());
+            let cps = [20, 30, 25, 35, 30, 40, 20, 30, 25, -150, -140, -130, -120, 200, 210, 190, 180, 600, 590, 610, 620];
+            for (i, cp) in cps.iter().enumerate().take(r.total()) {
+                r.set(i, crate::analysis::Score::Cp(*cp), Some("Nf3".into()));
+            }
+            an.review = Some(r);
+            an.go(10);
+        }
+        save(&mut a, "review", 130, 44);
+        save(&mut a, "review-small", 100, 30);
         let keep = a.analysis.take();
         a.daily = Some(crate::puzzle::tests::daily());
         a.solved = vec![("fbwGb".into(), 1392, "resuelto"), ("WKgLD".into(), 2152, "con ayuda")];
@@ -1432,7 +1873,7 @@ mod dump {
             a.img = None;
             a.out.clear();
             a.render(150, 50);
-            let b64: String = a.out.iter().filter(|o| o.contains("a=T")).flat_map(|o| o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string()))).collect();
+            let b64: String = a.out.iter().find(|o| o.contains("a=t,")).into_iter().flat_map(|o| o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string()))).collect();
             use base64::Engine;
             std::fs::write(format!("{dir}/{name}.png"), base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
         }
@@ -1450,7 +1891,44 @@ mod dump {
             a.img = None;
             a.out.clear();
             a.render(150, 50);
-            let b64: String = a.out.iter().filter(|o| o.contains("a=T")).flat_map(|o| o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string()))).collect();
+            // what the terminal would show: the still board with the sprites where they are placed
+            {
+                use base64::Engine;
+                let data = |o: &str| -> Vec<u8> { base64::engine::general_purpose::STANDARD.decode(o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string())).collect::<String>()).unwrap() };
+                let num = |o: &str, k: &str| -> usize { o.split([',', ';']).find_map(|f| f.strip_prefix(k)).and_then(|v| v.parse().ok()).unwrap_or(0) };
+                let boards: Vec<&String> = a.out.iter().filter(|o| o.contains("a=t,") && num(o.trim_start_matches("\x1b_G"), "i=") < 5000).collect();
+                let (mut img, bw, _) = decode_png(&data(boards[0]));
+                let bw = bw;
+                let (cw, ch) = (10.0, 20.0);
+                // the board's own placement is shown on the next frame: where show_image put it
+                let p = a.img_pending.unwrap();
+                for o in a.out.iter().filter(|o| o.contains("a=p,") && o.contains(",p=")) {
+                    let pos = o.trim_start_matches("\x1b[").split('H').next().unwrap();
+                    let (r, c) = pos.split_once(';').unwrap();
+                    let (r, c): (usize, usize) = (r.parse().unwrap(), c.parse().unwrap());
+                    let id = num(o.split("\x1b_G").nth(1).unwrap(), "i=");
+                    let (x, y) = (num(o, "X=") as f64, num(o, "Y=") as f64);
+                    let sent = a.out.iter().find(|t| t.contains(&format!("a=t,f=100,i={id},"))).expect("sprite sent");
+                    let (spr, sw, sh) = decode_png(&data(sent));
+                    let (x0, y0) = ((c as f64 - p.col as f64) * cw + x, (r as f64 - p.row as f64) * ch + y);
+                    for yy in 0..sh {
+                        for xx in 0..sw {
+                            let px = spr[yy * sw + xx];
+                            let (tx, ty) = (x0 as i64 + xx as i64, y0 as i64 + yy as i64);
+                            if px[3] > 0 && tx >= 0 && ty >= 0 && (tx as usize) < bw && (ty as usize) * bw + (tx as usize) < img.len() {
+                                img[ty as usize * bw + tx as usize] = px;
+                            }
+                        }
+                    }
+                }
+                let h = img.len() / bw;
+                let mut out = crate::image::Img::new(bw, h);
+                for (i, px) in img.iter().enumerate() {
+                    out.set((i % bw) as i64, (i / bw) as i64, [px[0], px[1], px[2]]);
+                }
+                std::fs::write(format!("{dir}/{name}-composed.png"), out.png()).unwrap();
+            }
+            let b64: String = a.out.iter().find(|o| o.contains("a=t,")).into_iter().flat_map(|o| o.split("\x1b_G").skip(1).filter_map(|c| c.split_once(';').map(|(_, d)| d.trim_end_matches("\x1b\\").to_string()))).collect();
             use base64::Engine;
             std::fs::write(format!("{dir}/{name}.png"), base64::engine::general_purpose::STANDARD.decode(b64).unwrap()).unwrap();
         }
@@ -1469,5 +1947,29 @@ mod dump {
         a.cfg.set_raw("view", "plana");
         a.tab = Tab::Config;
         save(&mut a, "config", 100, 30);
+    }
+}
+#[cfg(test)]
+mod pace {
+    #[test]
+    #[ignore]
+    fn render_pace() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut a = crate::app::App::new(tx, crate::store::Config::default());
+        a.api = Some(crate::lichess::Api::new("x"));
+        a.game = Some(crate::game::sample("e2e4 e7e5 g1f3", "started"));
+        a.tab = crate::app::Tab::Game;
+        a.cfg.set_raw("graphics", "imagen");
+        a.cell_px = Some((16.0, 32.0));
+        let m = a.game.as_ref().unwrap().last_motion().unwrap();
+        a.render(200, 60);
+        a.slide = Some((m, std::time::Instant::now()));
+        a.render(200, 60);
+        let t = std::time::Instant::now();
+        for _ in 0..100 {
+            a.render(200, 60);
+            a.out.clear();
+        }
+        println!("frame {:?}", t.elapsed() / 100);
     }
 }

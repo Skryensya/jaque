@@ -211,8 +211,14 @@ fn center_of(sq: Square) -> V3 {
 fn placed(scene: &Scene) -> Vec<(V3, Piece)> {
     let mut out = vec![];
     let along = |from: Square, to: Square, e: f64| center_of(from).add(center_of(to).sub(center_of(from)).mul(e));
+    if let Some((sq, p)) = scene.hide.and_then(|m| m.taken) {
+        out.push((center_of(sq), p));
+    }
     for sq in Square::ALL {
         let Some(p) = scene.board.piece_at(sq) else { continue };
+        if scene.hide.is_some_and(|m| m.to == sq || m.rook.is_some_and(|r| r.1 == sq)) {
+            continue;
+        }
         let mut at = center_of(sq);
         if let Some(a) = scene.slide {
             if a.m.to == sq {
@@ -252,6 +258,7 @@ pub struct Scene<'a> {
     pub accent: Rgb,
     pub look: Look3,
     pub slide: Option<Anim>,
+    pub hide: Option<crate::board::Motion>, // a move flying over the picture as sprites: its pieces left out
     pub letter: &'a dyn Fn(Role) -> char,
     pub label: Rgb,
 }
@@ -515,6 +522,32 @@ pub fn draw_image(scene: &Scene, proj: &Proj, w: usize, h: usize) -> crate::imag
     img
 }
 
+// The pieces of a move in flight, where the picture would draw them: placement id, piece, top-left and side, in the
+// picture's pixels. Lifted along the way as `placed` does.
+pub fn flying(board: &Board, a: Anim, proj: &Proj) -> Vec<(u32, Piece, f64, f64, usize)> {
+    let along = |from: Square, to: Square, e: f64| center_of(from).add(center_of(to).sub(center_of(from)).mul(e));
+    let mut out = vec![];
+    let mut put = |pid: u32, p: Piece, at: V3| {
+        if let Some((sx, sy, z)) = proj.project(at) {
+            let n = (proj.k / z * 0.92).round().max(4.0) as usize;
+            out.push((pid, p, sx - n as f64 / 2.0, sy + n as f64 * 0.1 - n as f64, n));
+        }
+    };
+    if let Some(p) = board.piece_at(a.m.to) {
+        let mut at = along(a.m.from, a.m.to, a.ease());
+        at.1 = a.lift() * if p.role == Role::Knight { 0.7 } else { 0.35 };
+        put(1, p, at);
+    }
+    if let Some((rf, rt)) = a.m.rook {
+        if let Some(p) = board.piece_at(rt) {
+            let mut at = along(rf, rt, a.ease());
+            at.1 = a.lift() * 0.15;
+            put(2, p, at);
+        }
+    }
+    out
+}
+
 // Where the frame's letters and numbers fall, in cells of a view cols×rows over an image w×h pixels; only where the
 // frame is wide enough to hold them.
 pub fn labels(proj: &Proj, w: usize, h: usize, cols: usize, rows: usize) -> Vec<(usize, usize, char)> {
@@ -549,7 +582,7 @@ mod tests {
         for look in [Look3::Color, Look3::Ascii] {
             for yaw in [0.0, 37.0, 90.0, 180.0, 300.0] {
                 for (w, h) in [(80, 30), (40, 14), (150, 50)] {
-                    let scene = Scene { board: &board, marks: &marks, theme: &t, accent: [200, 100, 50], look, slide: Some(Anim { m: crate::board::Motion { from: Square::G1, to: Square::F3, rook: None, taken: None }, t: 0.5 }), letter: &letter, label: [128; 3] };
+                    let scene = Scene { board: &board, marks: &marks, theme: &t, accent: [200, 100, 50], look, slide: Some(Anim { m: crate::board::Motion { from: Square::G1, to: Square::F3, rook: None, taken: None }, t: 0.5 }), hide: None, letter: &letter, label: [128; 3] };
                     let proj = Proj::new(Camera { yaw, pitch: 50.0, zoom: 1.0 }, w, h * 2);
                     let rows = draw(&scene, &proj, w, h);
                     assert_eq!(rows.len(), h);

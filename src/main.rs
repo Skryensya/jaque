@@ -12,6 +12,7 @@ mod image; //   the board as a real image, through the kitty graphics protocol
 mod view3d; //  the board in 3D: a camera that turns around it
 mod game; //    one game: moves, positions, clocks, how it ended
 mod analysis; // the analysis board: a line of moves to walk through and change, with its evaluation
+mod review; //  the computer's analysis of a whole game: every move judged, as on Lichess
 mod engine; //  Stockfish on this computer, over UCI
 mod lichess; // the Lichess API and its streams
 mod auth; //    signing in with Lichess (OAuth PKCE)
@@ -25,7 +26,8 @@ use std::io::Write;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-const TICK: Duration = Duration::from_millis(40); // the camera and the moves glide at 25 frames a second
+const TICK: Duration = Duration::from_millis(40); // clocks, notes, the camera easing
+const FRAME: Duration = Duration::from_millis(8); // while a move flies: about 120 frames a second, as fast as screens go
 
 // Alt screen, hidden cursor, autowrap off, mouse clicks (SGR), focus reports, and keys with Cmd told apart (the kitty
 // keyboard protocol's first level only, so typed text, accents included, still arrives as text). Restored when
@@ -135,8 +137,10 @@ fn run() -> Result<(), String> {
     let mut next_tick = Instant::now() + TICK;
     let mut dirty = true;
     let mut repainted = Instant::now();
+    let mut drawn = Instant::now();
     while !app.quit {
-        match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+        let wake = if app.animating() { next_tick.min(drawn + FRAME) } else { next_tick };
+        match rx.recv_timeout(wake.saturating_duration_since(Instant::now())) {
             Ok(m) => {
                 let mut next = Some(m);
                 while let Some(m) = next {
@@ -159,12 +163,16 @@ fn run() -> Result<(), String> {
             dirty |= app.tick();
             next_tick = Instant::now() + TICK;
         }
+        if app.animating() && drawn.elapsed() >= FRAME {
+            dirty |= app.tick_frame();
+        }
         if dirty && !app.quit {
             dirty = false;
             let (w, h) = terminal::size().unwrap_or((80, 24));
             // how big a cell is in pixels, for the board as an image
             app.cell_px = terminal::window_size().ok().filter(|s| s.width > 0 && s.height > 0 && s.columns > 0 && s.rows > 0).map(|s| (s.width as f64 / s.columns as f64, s.height as f64 / s.rows as f64));
             let frame = app.render(w as usize, h as usize);
+            drawn = Instant::now();
             let mut out = std::io::stdout().lock();
             // one synchronized update: the terminal shows the whole frame at once, the new board image in the same
             // instant the old one goes, so nothing flickers in between

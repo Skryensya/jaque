@@ -74,6 +74,55 @@ impl Engine {
     }
 }
 
+// One position at a time, waiting for each answer: for going through a whole game (the computer's analysis).
+pub struct Searcher {
+    stdin: ChildStdin,
+    child: Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Searcher {
+    pub fn start() -> Option<Searcher> {
+        let mut child = Command::new(find()?).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let stdout = child.stdout.take()?;
+        let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1));
+        writeln!(stdin, "uci\nsetoption name Threads value {threads}\nsetoption name Hash value 64\nisready").ok()?;
+        let (tx, lines) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        while lines.recv_timeout(std::time::Duration::from_secs(5)).ok()? != "readyok" {}
+        Some(Searcher { stdin, child, lines })
+    }
+    // The evaluation of a position (from the side to move) and the best move, to a depth.
+    pub fn eval(&mut self, fen: &str, depth: u32) -> Option<(Info, String)> {
+        writeln!(self.stdin, "position fen {fen}\ngo depth {depth}").ok()?;
+        let mut last = None;
+        loop {
+            let line = self.lines.recv_timeout(std::time::Duration::from_secs(30)).ok()?;
+            if let Some(rest) = line.strip_prefix("bestmove ") {
+                let best = rest.split_whitespace().next().unwrap_or("").to_string();
+                return last.map(|i| (i, best));
+            }
+            if let Some(i) = parse(&line).filter(|i| i.multipv == 1) {
+                last = Some(i);
+            }
+        }
+    }
+}
+
+impl Drop for Searcher {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.child.kill();
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "quit");

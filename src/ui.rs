@@ -23,6 +23,10 @@ pub fn gray() -> Rgb {
 pub fn bar() -> Rgb {
     pick([28, 28, 28], [232, 232, 234]) // the tab bar
 }
+// Behind the 3D board: a floor fading from the top of the view to its bottom.
+pub fn backdrop() -> (Rgb, Rgb) {
+    (pick([14, 15, 19], [240, 240, 238]), pick([36, 37, 45], [210, 210, 206]))
+}
 pub fn rib() -> Rgb {
     pick([48, 48, 52], [216, 216, 222]) // tabs, labels and the selected row
 }

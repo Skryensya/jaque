@@ -127,6 +127,8 @@ pub struct Past {
     pub initial_fen: Option<String>,
     pub created: i64, // ms
     pub rated: bool,
+    pub evals: Vec<(Option<i64>, Option<i64>, Option<String>)>, // Lichess's analysis, after each move: cp, mate, the better move
+    pub accuracy: (Option<i64>, Option<i64>),
 }
 impl Past {
     pub fn from(g: &Value, me: &str) -> Option<Past> {
@@ -166,6 +168,8 @@ impl Past {
             initial_fen: g["initialFen"].as_str().map(String::from),
             created: g["createdAt"].as_i64().unwrap_or(0),
             rated: g["rated"].as_bool().unwrap_or(false),
+            evals: g["analysis"].as_array().map_or(vec![], |a| a.iter().map(|e| (e["eval"].as_i64(), e["mate"].as_i64(), e["best"].as_str().map(String::from))).collect()),
+            accuracy: (g["players"]["white"]["analysis"]["accuracy"].as_i64(), g["players"]["black"]["analysis"]["accuracy"].as_i64()),
         })
     }
     pub fn over(&self) -> bool {

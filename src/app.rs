@@ -59,12 +59,6 @@ fn seek_name((m, s): (u32, u32)) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     Head(&'static str),
-    Seek(u32, u32),
-    Rated,
-    Clock,
-    Side,
-    Ai,
-    Friend,
     Board,
     History,
     Daily,
@@ -77,8 +71,61 @@ impl Row {
     pub fn selectable(&self) -> bool {
         !matches!(self, Row::Head(_) | Row::Info(_))
     }
-    fn adjustable(&self) -> bool {
-        matches!(self, Row::Rated | Row::Clock | Row::Side | Row::Ai)
+}
+
+// Inicio's left side, as on Lichess: quick pairing tiles (the seeks, then one to choose everything), and under them
+// the three ways to set up a game of your own.
+pub const TILES: usize = SEEKS.len() + 1;
+pub const ACTIONS: [(&str, &str); 3] = [("Crear partida", "buscar rival a tu medida"), ("Retar a un amigo", "por su nombre en Lichess"), ("Jugar con el ordenador", "Stockfish, del nivel 1 al 8")];
+
+// A game set up before it starts: what kind, and the options it has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SetupKind {
+    Seek,
+    Ai,
+    Friend,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SetupField {
+    Kind,
+    Name,
+    Clock,
+    Level,
+    Side,
+    Rated,
+    Go,
+}
+pub struct Setup {
+    pub kind: SetupKind,
+    pub row: usize,
+    pub name: String,
+}
+impl Setup {
+    pub fn fields(&self) -> Vec<SetupField> {
+        use SetupField::*;
+        match self.kind {
+            SetupKind::Seek => vec![Kind, Clock, Rated, Go],
+            SetupKind::Ai => vec![Kind, Level, Clock, Side, Go],
+            SetupKind::Friend => vec![Kind, Name, Clock, Side, Rated, Go],
+        }
+    }
+    pub fn field(&self) -> SetupField {
+        let f = self.fields();
+        f[self.row.min(f.len() - 1)]
+    }
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            SetupKind::Seek => "Crear partida",
+            SetupKind::Ai => "Jugar con el ordenador",
+            SetupKind::Friend => "Retar a un amigo",
+        }
+    }
+    pub fn go(&self) -> &'static str {
+        match self.kind {
+            SetupKind::Seek => "Buscar rival",
+            SetupKind::Ai => "Jugar",
+            SetupKind::Friend => "Enviar desafío",
+        }
     }
 }
 
@@ -121,7 +168,6 @@ pub struct Wait {
 #[derive(PartialEq, Eq)]
 pub enum FieldFor {
     Chat,
-    Friend,
     Token,
 }
 pub struct Field {
@@ -218,8 +264,13 @@ pub struct App {
     pub img_used: bool,              // whether this frame drew it
     pub img_seq: u32,                // how many images have been sent, for fresh ids
     pub img_pending: Option<crate::image::Pending>, // sent, to be shown on the next frame
+    pub img_trash: Option<u32>,                     // under the one shown, to go on the next frame
+    pub sprites: std::collections::HashMap<(Role, bool, (usize, usize)), u32>, // pieces sent as images, by size
+    pub placed: Vec<(u32, u32)>,                    // the sprites on screen: placement, image
     // over everything
     pub field: Option<Field>,
+    pub setup: Option<Setup>,
+    pub seek_clock: usize, // the clock a seek of your own asks for, in SEEKS
     pub modal: Option<Modal>,
     pub help: bool,
     pub note: Option<(String, Instant, bool)>,
@@ -295,6 +346,7 @@ impl App {
         let clock = cfg.get_raw("clock").and_then(|v| v.parse().ok()).unwrap_or(5usize).min(CLOCKS.len() - 1);
         let rated = cfg.get_raw("rated") != Some("no");
         let side = cfg.get_raw("side").and_then(|v| v.parse().ok()).unwrap_or(0usize).min(2);
+        let seek_clock = cfg.get_raw("seek").and_then(|v| v.parse().ok()).unwrap_or(3usize).min(SEEKS.len() - 1);
         let pitch = cfg.get_raw("pitch").and_then(|v| v.parse().ok()).unwrap_or(52.0f64).clamp(20.0, 88.0);
         let mut app = App {
             tx,
@@ -306,7 +358,7 @@ impl App {
             quit: false,
             restart: false,
             col: 0,
-            sel: [1, 1],
+            sel: [3, 1],
             level,
             clock,
             rated,
@@ -350,7 +402,12 @@ impl App {
             img_used: false,
             img_seq: 0,
             img_pending: None,
+            img_trash: None,
+            sprites: std::collections::HashMap::new(),
+            placed: vec![],
             field: None,
+            setup: None,
+            seek_clock: 0,
             modal: None,
             help: false,
             note: None,
@@ -363,6 +420,7 @@ impl App {
             connected_at: Instant::now(),
             known: HashSet::new(),
         };
+        app.seek_clock = seek_clock;
         app.cam.pitch = pitch;
         app.cam_target.pitch = pitch;
         let zoom = app.cfg.get_raw("zoom").and_then(|v| v.parse().ok()).unwrap_or(1.0f64).clamp(0.7, 2.0);
@@ -370,6 +428,11 @@ impl App {
         app.cam_target.zoom = zoom;
         app.apply_look();
         app
+    }
+
+    // Whether the screen should be drawn at its own pace: a move in flight, or a picture about to be swapped.
+    pub fn animating(&self) -> bool {
+        self.slide.is_some() || self.img_pending.is_some() || self.img_trash.is_some()
     }
 
     // The move being shown, part of the way through.
@@ -388,7 +451,10 @@ impl App {
         self.cfg.get("input")
     }
     pub fn three_d(&self) -> bool {
-        self.cfg.get("view") == "3d"
+        // Inside a desk without images, 3D in half blocks cannot be read in a window: the flat board, without
+        // touching what is chosen.
+        let plain_desk = std::env::var_os("DESK").is_some() && std::env::var_os("DESK_IMAGES").is_none();
+        self.cfg.get("view") == "3d" && !plain_desk
     }
     // Whether the board goes as a real image: the terminal shows them and says how big its cells are.
     pub fn images(&self) -> bool {
@@ -602,6 +668,14 @@ impl App {
     }
 
     // What moves by itself: clocks, the spinner, notes that expire, the list of games now and then.
+    // Between ticks, while something moves: the move lands when its time is up, and the screen is drawn again.
+    pub fn tick_frame(&mut self) -> bool {
+        if self.slide.is_some_and(|(_, at)| at.elapsed() > SLIDE) {
+            self.slide = None;
+        }
+        true
+    }
+
     pub fn tick(&mut self) -> bool {
         let mut dirty = false;
         if self.note.as_ref().is_some_and(|n| n.1.elapsed() > NOTE_LASTS) {
@@ -622,7 +696,7 @@ impl App {
             self.cam = self.cam_target;
             dirty = true;
         }
-        if self.img_pending.is_some() {
+        if self.img_pending.is_some() || self.img_trash.is_some() {
             dirty = true; // so the picture just sent gets shown
         }
         if let Some((_, at)) = self.slide {
@@ -1553,7 +1627,7 @@ impl App {
         }
         self.hist_loading = true;
         let until = if more { self.history.last().map_or(String::new(), |g| format!("&until={}", g.created - 1)) } else { String::new() };
-        let path = format!("/api/games/user/{me}?max=30&moves=true&opening=true&pgnInJson=false{until}");
+        let path = format!("/api/games/user/{me}?max=30&moves=true&opening=true&evals=true&accuracy=true&pgnInJson=false{until}");
         self.bg(
             move |api| api.lines(&path),
             move |app, r| {
@@ -1624,8 +1698,12 @@ impl App {
         if !g.opening.is_empty() {
             sub += &format!(" · {}", g.opening);
         }
-        let mut a = Analysis::from_sans(start, &g.moves, format!("{} vs {}", g.white, g.black), sub);
+        let mut a = Analysis::from_sans(start.clone(), &g.moves, format!("{} vs {}", g.white, g.black), sub);
         a.white_bottom = g.mine_white;
+        // analysed on Lichess: its analysis comes with it
+        if !g.evals.is_empty() {
+            a.review = Some(crate::review::Review::from_lichess(a.moves.clone(), a.sans.clone(), &start, &g.evals, g.accuracy));
+        }
         a.game_id = Some(g.id.clone());
         self.open_analysis(a);
     }
@@ -1690,6 +1768,48 @@ impl App {
                 }
             })));
         });
+    }
+
+    // The computer's analysis of the line on the board: Stockfish through every position, once, on request.
+    fn start_review(&mut self) {
+        if self.solving() {
+            return self.say("Primero termina el reto");
+        }
+        let Some(a) = &mut self.analysis else { return };
+        if a.moves.is_empty() {
+            return self.say("No hay jugadas que analizar");
+        }
+        if a.review.as_ref().is_some_and(|r| r.moves == a.moves) {
+            return self.say("Esta partida ya está analizada");
+        }
+        if crate::engine::find().is_none() {
+            let lichess = a.game_id.is_some();
+            return self.warn(if lichess { "Hace falta Stockfish (brew install stockfish), o pídelo en Lichess con o" } else { "Hace falta Stockfish: brew install stockfish" });
+        }
+        let r = crate::review::Review::new(a.moves.clone(), a.sans.clone(), a.start_turn(), format!("análisis del ordenador · Stockfish · prof. {}", crate::review::DEPTH));
+        let alive = r.alive.clone();
+        let positions = a.positions().to_vec();
+        a.review = Some(r);
+        let (tx, tx2, mine) = (self.tx.clone(), self.tx.clone(), alive.clone());
+        crate::review::run(
+            positions,
+            alive,
+            move |i, score, best| {
+                let mine = mine.clone();
+                let _ = tx.send(Msg::Apply(Box::new(move |app| {
+                    let Some(r) = app.analysis.as_mut().and_then(|a| a.review.as_mut()).filter(|r| Arc::ptr_eq(&r.alive, &mine)) else { return };
+                    r.set(i, score, best);
+                    if !r.running() {
+                        let (w, b) = (r.white.accuracy, r.black.accuracy);
+                        app.say(format!("Análisis listo · precisión {} y {}", w.map_or("?".into(), |a| format!("{a}%")), b.map_or("?".into(), |a| format!("{a}%"))));
+                    }
+                })));
+            },
+            move || {
+                let _ = tx2.send(Msg::Apply(Box::new(|app| app.warn("Stockfish no respondió: el análisis se detuvo"))));
+            },
+        );
+        self.say("Analizando la partida con Stockfish…");
     }
 
     fn analysis_step(&mut self, d: i64) {
@@ -1759,6 +1879,7 @@ impl App {
                     None => self.warn("Ese FEN no es una posición válida"),
                 },
                 "pista" | "p" => self.puzzle_hint(),
+                "analizar" | "ordenador" | "a" => self.start_review(),
                 "solucion" | "solución" | "ver" => self.puzzle_give_up(),
                 "otro" | "siguiente" | "reto" => self.fetch_puzzle(false),
                 "hoy" | "diario" => self.fetch_puzzle(true),
@@ -1774,7 +1895,7 @@ impl App {
                 "teclas" => self.help = true,
                 "salir" => self.quit = true,
                 other if self.puzzle().is_some() => self.warn(format!("En el reto: :pista, :solución, :otro, :hoy, :girar (no «{other}»)")),
-                other => self.warn(format!("En el análisis: :fen, :girar, :motor, :volver, :lichess, :reto (no «{other}»)")),
+                other => self.warn(format!("En el análisis: :analizar, :motor, :fen, :girar, :volver, :lichess, :reto (no «{other}»)")),
             }
             return;
         }
@@ -1812,6 +1933,7 @@ impl App {
                         self.cam_target.yaw += 180.0;
                     }
                     'p' => self.puzzle_hint(),
+                    'a' => self.start_review(),
                     'g' => self.puzzle_give_up(),
                     'n' => self.fetch_puzzle(false),
                     's' if self.solving() => self.say("El motor mira cuando termine el reto"),
@@ -1892,6 +2014,7 @@ impl App {
             KeyCode::Char('o') => self.analysis_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             KeyCode::Char('v') => self.act(Act::View),
             KeyCode::Char('p') => self.puzzle_hint(),
+            KeyCode::Char('a') => self.start_review(),
             KeyCode::Char('g') => self.puzzle_give_up(),
             KeyCode::Char('n') => self.fetch_puzzle(false),
             KeyCode::Char('r') if !self.solving() => {
@@ -2093,9 +2216,6 @@ impl App {
         r.done = true;
         r.next = None;
         let (id, rating, how, clean, daily) = (r.p.id.clone(), r.p.rating, r.result(), r.clean(), r.p.daily);
-        // now the engine may look
-        a.engine_on = true;
-        a.due = Some(Instant::now() + SLIDE);
         self.solved.retain(|(i, ..)| *i != id);
         self.solved.push((id.clone(), rating, how));
         if daily {
@@ -2193,6 +2313,10 @@ impl App {
             self.field_key(k);
             return true;
         }
+        if self.setup.is_some() {
+            self.setup_key(k);
+            return true;
+        }
         if self.help {
             self.help = false;
             return true;
@@ -2282,14 +2406,10 @@ impl App {
         }
     }
 
+    // Inicio's right side: your games, challenges, training, your ratings. (The left side is the tiles.)
     pub fn rows(&self, col: usize) -> Vec<Row> {
         if col == 0 {
-            let mut r = vec![Row::Head("Buscar rival")];
-            r.extend(SEEKS.iter().map(|&(t, i)| Row::Seek(t, i)));
-            r.push(Row::Rated);
-            r.extend([Row::Head("A tu medida"), Row::Clock, Row::Side, Row::Ai, Row::Friend]);
-            r.extend([Row::Head("Entrenar"), Row::Daily, Row::Puzzle, Row::History, Row::Board]);
-            return r;
+            return vec![];
         }
         let mut r = vec![Row::Head("Tus partidas")];
         if self.playing.is_empty() {
@@ -2301,6 +2421,7 @@ impl App {
             r.push(Row::Info("Nadie te ha desafiado".into()));
         }
         r.extend((0..self.challenges.len()).map(Row::Challenge));
+        r.extend([Row::Head("Entrenar"), Row::Daily, Row::Puzzle, Row::History, Row::Board]);
         if !self.solved.is_empty() {
             r.push(Row::Head("Retos de hoy"));
             r.extend(self.solved.iter().rev().take(6).map(|(id, rating, how)| Row::Info(format!("#{id:<8} {rating:<6} {how}"))));
@@ -2339,34 +2460,119 @@ impl App {
         self.rows(self.col).get(self.sel[self.col]).cloned()
     }
 
-    fn adjust(&mut self, row: &Row, dir: i64) {
-        match row {
-            Row::Rated => {
-                self.rated = !self.rated;
-                self.cfg.set_raw("rated", if self.rated { "sí" } else { "no" });
+    // ── setting up a game ────────────────────────────────────────────────────────────────────────────────────────
+
+    pub fn open_setup(&mut self, kind: SetupKind) {
+        let name = match &self.again {
+            Some(Again::Friend(n)) => n.clone(),
+            _ => String::new(),
+        };
+        // a friend's name first when there is none yet; else straight on the button
+        let mut st = Setup { kind, row: 0, name };
+        st.row = st.fields().iter().position(|f| *f == if kind == SetupKind::Friend && st.name.is_empty() { SetupField::Name } else { SetupField::Go }).unwrap_or(0);
+        self.setup = Some(st);
+    }
+
+    fn setup_adjust(&mut self, dir: i64) {
+        let Some(st) = &mut self.setup else { return };
+        let step = |i: usize, n: usize| (i as i64 + dir).rem_euclid(n as i64) as usize;
+        match st.field() {
+            SetupField::Kind => {
+                let kinds = [SetupKind::Seek, SetupKind::Ai, SetupKind::Friend];
+                let i = kinds.iter().position(|k| *k == st.kind).unwrap_or(0);
+                st.kind = kinds[step(i, 3)];
+                st.row = 0;
             }
-            Row::Clock => {
-                self.clock = (self.clock as i64 + dir).rem_euclid(CLOCKS.len() as i64) as usize;
+            SetupField::Clock if st.kind == SetupKind::Seek => {
+                self.seek_clock = step(self.seek_clock, SEEKS.len());
+                self.cfg.set_raw("seek", &self.seek_clock.to_string());
+            }
+            SetupField::Clock => {
+                self.clock = step(self.clock, CLOCKS.len());
                 self.cfg.set_raw("clock", &self.clock.to_string());
             }
-            Row::Side => {
-                self.side = (self.side as i64 + dir).rem_euclid(3) as usize;
-                self.cfg.set_raw("side", &self.side.to_string());
-            }
-            Row::Ai => {
+            SetupField::Level => {
                 self.level = (self.level as i64 + dir).clamp(1, 8) as usize;
                 self.cfg.set_raw("level", &self.level.to_string());
             }
+            SetupField::Side => {
+                self.side = step(self.side, 3);
+                self.cfg.set_raw("side", &self.side.to_string());
+            }
+            SetupField::Rated => {
+                self.rated = !self.rated;
+                self.cfg.set_raw("rated", if self.rated { "sí" } else { "no" });
+            }
+            SetupField::Name | SetupField::Go => {}
+        }
+    }
+
+    // Starts what is set up: from any row, as the button says.
+    fn setup_go(&mut self) {
+        let Some(st) = &mut self.setup else { return };
+        match st.kind {
+            SetupKind::Seek => {
+                self.setup = None;
+                self.seek(SEEKS[self.seek_clock]);
+            }
+            SetupKind::Ai => {
+                self.setup = None;
+                self.play_ai();
+            }
+            SetupKind::Friend if st.name.trim().is_empty() => {
+                st.row = st.fields().iter().position(|f| *f == SetupField::Name).unwrap_or(0);
+                self.warn("Escribe el nombre de tu amigo en Lichess");
+            }
+            SetupKind::Friend => {
+                let name = st.name.clone();
+                self.setup = None;
+                self.challenge(&name);
+            }
+        }
+    }
+
+    fn setup_key(&mut self, k: KeyEvent) {
+        let Some(st) = &mut self.setup else { return };
+        let n = st.fields().len();
+        let naming = st.field() == SetupField::Name;
+        match k.code {
+            KeyCode::Esc => self.setup = None,
+            KeyCode::Enter => self.setup_go(),
+            KeyCode::Up | KeyCode::BackTab => st.row = (st.row + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => st.row = (st.row + 1) % n,
+            KeyCode::Left => self.setup_adjust(-1),
+            KeyCode::Right => self.setup_adjust(1),
+            KeyCode::Backspace if naming => {
+                st.name.pop();
+            }
+            KeyCode::Char(c) if naming && !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                if st.name.chars().count() < 30 && (c.is_alphanumeric() || "_-@".contains(c)) {
+                    st.name.push(c);
+                }
+            }
+            KeyCode::Char('k') => st.row = (st.row + n - 1) % n,
+            KeyCode::Char('j') => st.row = (st.row + 1) % n,
+            KeyCode::Char('h') => self.setup_adjust(-1),
+            KeyCode::Char('l') | KeyCode::Char(' ') => self.setup_adjust(1),
             _ => {}
+        }
+    }
+
+    // A tile or an action on Inicio's left side.
+    pub fn quick(&mut self, i: usize) {
+        match i {
+            i if i < SEEKS.len() => self.seek(SEEKS[i]),
+            i if i < TILES => self.open_setup(SetupKind::Seek),
+            i => match i - TILES {
+                0 => self.open_setup(SetupKind::Seek),
+                1 => self.open_setup(SetupKind::Friend),
+                _ => self.open_setup(SetupKind::Ai),
+            },
         }
     }
 
     fn activate(&mut self, row: Row) {
         match row {
-            Row::Seek(t, i) => self.seek((t, i)),
-            Row::Rated | Row::Clock | Row::Side => self.adjust(&row, 1),
-            Row::Ai => self.play_ai(),
-            Row::Friend => self.field = Some(Field { label: "Retar a", text: String::new(), purpose: FieldFor::Friend }),
             Row::History => self.show_history(),
             Row::Daily => self.fetch_puzzle(true),
             Row::Puzzle => self.fetch_puzzle(false),
@@ -2383,26 +2589,57 @@ impl App {
 
     fn home_key(&mut self, k: KeyEvent) {
         let row = self.current_row();
+        let last = TILES + ACTIONS.len() - 1;
+        let i = self.sel[0].min(last);
+        let left = self.col == 0;
         match k.code {
-            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
-            KeyCode::Left | KeyCode::Char('h') => match row {
-                Some(r) if r.adjustable() => self.adjust(&r, -1),
-                _ => self.col = 0,
-            },
-            KeyCode::Right | KeyCode::Char('l') => match row {
-                Some(r) if r.adjustable() => self.adjust(&r, 1),
-                _ => {
+            // the tiles go three to a row; the actions under them one to a row
+            KeyCode::Up | KeyCode::Char('k') if left => {
+                self.sel[0] = match i {
+                    i if i < 3 => i,
+                    i if i < TILES => i - 3,
+                    i if i == TILES => TILES - 2,
+                    i => i - 1,
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') if left => {
+                self.sel[0] = match i {
+                    i if i + 3 < TILES => i + 3,
+                    i if i < TILES => TILES,
+                    i => (i + 1).min(last),
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') if left => {
+                if i < TILES && i % 3 > 0 {
+                    self.sel[0] = i - 1;
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') if left => {
+                if i < TILES && i % 3 < 2 {
+                    self.sel[0] = i + 1;
+                } else {
                     self.col = 1;
                     self.fix_sel(1);
                 }
-            },
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
+            KeyCode::Left | KeyCode::Char('h') => self.col = 0,
+            KeyCode::Enter | KeyCode::Char(' ') if left => self.quick(i),
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(r) = row {
                     self.activate(r);
                 }
             }
-            KeyCode::Char('x') => {
+            KeyCode::Char('c') => self.open_setup(SetupKind::Seek),
+            KeyCode::Char('a') => self.open_setup(SetupKind::Friend),
+            KeyCode::Char('o') => self.open_setup(SetupKind::Ai),
+            KeyCode::Char('p') => {
+                self.rated = !self.rated;
+                self.cfg.set_raw("rated", if self.rated { "sí" } else { "no" });
+                self.say(if self.rated { "Partidas rápidas con puntos" } else { "Partidas rápidas amistosas" });
+            }
+            KeyCode::Char('x') if !left => {
                 if let Some(Row::Challenge(i)) = row {
                     self.decline(i);
                 }
@@ -2653,7 +2890,6 @@ impl App {
                 let f = self.field.take().expect("open");
                 match f.purpose {
                     FieldFor::Chat => self.send_chat(&f.text),
-                    FieldFor::Friend => self.challenge(&f.text),
                     FieldFor::Token => {
                         let t = f.text.trim().to_string();
                         if !t.is_empty() {
@@ -2786,7 +3022,9 @@ impl App {
                     let again = self.col == col && self.sel[col] == row;
                     self.col = col;
                     self.sel[col] = row;
-                    if again {
+                    if again && col == 0 {
+                        self.quick(row);
+                    } else if again {
                         if let Some(r) = self.current_row() {
                             self.activate(r);
                         }
@@ -2976,7 +3214,7 @@ mod tests {
         let r = app.puzzle().unwrap();
         assert!(r.done);
         assert_eq!(r.result(), "con ayuda");
-        assert!(app.analysis.as_ref().unwrap().engine_on);
+        assert!(!app.analysis.as_ref().unwrap().engine_on, "the engine only when asked for");
         assert_eq!(app.solved.len(), 1);
         // a hint marks the piece; giving up plays the rest
         app.open_puzzle(&crate::puzzle::tests::daily(), false);

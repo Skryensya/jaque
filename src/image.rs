@@ -2,7 +2,7 @@
 // its own small resolution (16 pixels a square), then every pixel made a square block by a whole factor, so it is
 // crisp at any size. Encoded as PNG and placed under the text, below the cells' backgrounds, so modals and help
 // still cover it. Other terminals keep the board in text.
-use crate::board::{Anim, Marks, Theme};
+use crate::board::{Anim, Marks, Motion, Theme};
 use crate::ui::{mix, Rgb, PREMOVE, RED, YELLOW};
 use base64::Engine;
 use shakmaty::{Board, Color, Piece, Role, Square};
@@ -34,14 +34,18 @@ pub fn transmit(png: &[u8], id: u32) -> String {
 }
 // Shows an image already sent at 1-indexed row/col over cols×rows cells, under the cells' backgrounds, so text and
 // modals stay on top.
+// A newer picture goes above the one before it (z rises with the id, all of them under the cells' backgrounds).
 pub fn show(id: u32, row: usize, col: usize, cols: usize, rows: usize) -> String {
-    format!("\x1b[{row};{col}H\x1b_Ga=p,i={id},c={cols},r={rows},C=1,z=-1073741825,q=2\x1b\\")
+    let z = -1_073_742_826 + (id % 1000) as i64;
+    format!("\x1b[{row};{col}H\x1b_Ga=p,i={id},c={cols},r={rows},C=1,z={z},q=2\x1b\\")
 }
 
 // A picture sent and waiting to be shown on the next frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Pending {
     pub key: u64,
+    pub opaque: bool, // covers all its cells: the one before it can stay under it a moment
+    pub still: bool,  // the board under a move in flight: the sprites stay while it is shown
     pub id: u32,
     pub row: usize,
     pub col: usize,
@@ -96,12 +100,53 @@ impl Img {
         }
     }
     // Each pixel as an s×s block, centred in w×h.
+    // Scaled up s times in blocks, centred in w×h; what is left at the edges stays empty.
     pub fn upscale(&self, s: usize, w: usize, h: usize) -> Img {
         let mut out = Img::new(w, h);
         let (ox, oy) = ((w.saturating_sub(self.w * s)) / 2, (h.saturating_sub(self.h * s)) / 2);
         for y in 0..(self.h * s).min(h) {
             for x in 0..(self.w * s).min(w) {
                 out.px[(y + oy) * w + x + ox] = self.px[(y / s) * self.w + x / s];
+            }
+        }
+        out
+    }
+
+    // Fills what is empty with a backdrop from `top` to `bottom`, in a few bands (as pixel art would), so the picture
+    // covers every cell it is over and the one before it can stay under it a moment without showing through.
+    pub fn backdrop(&mut self, top: Rgb, bottom: Rgb) {
+        const BANDS: usize = 7;
+        for y in 0..self.h {
+            let band = (y * BANDS / self.h.max(1)) as f64 / (BANDS - 1) as f64;
+            let c = mix(top, bottom, band);
+            for x in 0..self.w {
+                let p = &mut self.px[y * self.w + x];
+                if p[3] == 0 {
+                    *p = [c[0], c[1], c[2], 255];
+                }
+            }
+        }
+    }
+
+    // The 8×8 board drawn small (squares of `sq` pixels) laid out over exactly w×h: square i starts where the i-th
+    // eighth does, so it lines up with the cells, and inside it the pixels are whole blocks, the same size in every
+    // square, centred (the square's edge pixels fill what is left).
+    pub fn fit_squares(&self, sq: usize, w: usize, h: usize) -> Img {
+        let mut out = Img::new(w, h);
+        let (kx, ky) = (((w / 8) / sq).max(1), ((h / 8) / sq).max(1));
+        let k = kx.min(ky);
+        let axis = |v: usize, n: usize| -> usize {
+            let i = (v * 8 / n).min(7);
+            let (a, b) = ((i * n).div_ceil(8), ((i + 1) * n).div_ceil(8));
+            let pad = (b - a).saturating_sub(k * sq) / 2;
+            let local = (v - a).saturating_sub(pad) / k;
+            i * sq + local.min(sq - 1)
+        };
+        let xs: Vec<usize> = (0..w).map(|x| axis(x, w)).collect();
+        for y in 0..h {
+            let sy = axis(y, h);
+            for (x, sx) in xs.iter().enumerate() {
+                out.px[y * w + x] = self.px[sy * self.w + sx];
             }
         }
         out
@@ -154,11 +199,40 @@ fn crc32(bytes: &[u8]) -> u32 {
 pub fn board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, w: usize, h: usize, slide: Option<Anim>) -> Img {
     let side = w.min(h);
     let sq = if side >= 256 { 16 } else { 8 };
-    let scale = (side / (8 * sq)).max(1);
-    small_board(board, white_bottom, marks, theme, accent, sq, slide).upscale(scale, w, h)
+    small_board(board, white_bottom, marks, theme, accent, sq, slide, None).fit_squares(sq, w, h)
 }
 
-fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, sq: usize, slide: Option<Anim>) -> Img {
+// The board while a move flies over it as sprites: without the pieces in flight, with what they take still there.
+pub fn board_still(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, w: usize, h: usize, m: Motion) -> Img {
+    let side = w.min(h);
+    let sq = if side >= 256 { 16 } else { 8 };
+    small_board(board, white_bottom, marks, theme, accent, sq, None, Some(m)).fit_squares(sq, w, h)
+}
+
+// One piece as an image w×h: its n×n pixel art, each pixel k×k, at the top-left; the rest empty.
+pub fn sprite_art(role: Role, white: bool, n: usize, k: usize, w: usize, h: usize) -> Img {
+    let mut art = Img::new(n, n);
+    art.piece(role, white, 0, 0, n);
+    let mut out = Img::new(w, h);
+    for y in 0..(n * k).min(h) {
+        for x in 0..(n * k).min(w) {
+            out.px[y * w + x] = art.px[(y / k) * n + x / k];
+        }
+    }
+    out
+}
+
+// Puts (or moves) placement `pid` of image `id` at a cell plus a pixel offset inside it, over cols×rows cells. The
+// same id and pid again moves it: nothing is sent but where. Above every board picture, under the text.
+pub fn place(id: u32, pid: u32, row: usize, col: usize, x: usize, y: usize, cols: usize, rows: usize) -> String {
+    format!("\x1b[{row};{col}H\x1b_Ga=p,i={id},p={pid},X={x},Y={y},c={cols},r={rows},C=1,z=-1073741825,q=2\x1b\\")
+}
+// Takes a placement away, keeping its image for the next time.
+pub fn unplace(id: u32, pid: u32) -> String {
+    format!("\x1b_Ga=d,d=i,i={id},p={pid},q=2\x1b\\")
+}
+
+fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, accent: Rgb, sq: usize, slide: Option<Anim>, hide: Option<Motion>) -> Img {
     let n = 8 * sq;
     let mut img = Img::new(n, n);
     let s = sq as i64;
@@ -213,8 +287,14 @@ fn small_board(board: &Board, white_bottom: bool, marks: &Marks, theme: &Theme, 
             draw.push((p, at(q), 0, u8::from(a.t > 0.45)));
         }
     }
+    if let Some((q, p)) = hide.and_then(|m| m.taken) {
+        draw.push((p, at(q), 0, 0));
+    }
     for q in Square::ALL {
         let Some(p) = board.piece_at(q) else { continue };
+        if hide.is_some_and(|m| m.to == q || m.rook.is_some_and(|r| r.1 == q)) {
+            continue; // in flight, as a sprite
+        }
         let (mut xy, mut up) = (at(q), 0);
         if let Some(a) = slide {
             if a.m.to == q {
@@ -252,18 +332,20 @@ mod tests {
         let marks = Marks { cursor: Some(Square::E2), targets: vec![Square::E3, Square::D7], check: Some(Square::E8), ..Default::default() };
         let img = board(&Board::default(), true, &marks, &crate::board::theme("verde"), [200, 100, 50], 700, 700, Some(Anim { m: crate::board::Motion { from: Square::G1, to: Square::F3, rook: None, taken: None }, t: 0.5 }));
         assert_eq!((img.w, img.h), (700, 700));
-        // 128 pixels scaled 5 times, in blocks of 5×5
-        let (ox, oy) = ((700 - 640) / 2, (700 - 640) / 2);
-        for (bx, by) in [(3, 7), (40, 100), (90, 20)] {
-            let first = img.get(ox + bx * 5, oy + by * 5);
-            assert!((0..25).all(|i| img.get(ox + bx * 5 + i % 5, oy + by * 5 + i / 5) == first), "block {bx},{by}");
+        // squares of 87 or 88 pixels, each starting at an eighth; inside, the 16 pixels of a square in 5×5 blocks
+        for (lx, ly) in [(3usize, 7usize), (8, 8), (12, 3)] {
+            let (x0, y0) = (4 + lx * 5, 4 + ly * 5);
+            let first = img.get(x0 as i64, y0 as i64);
+            assert!((y0..y0 + 5).all(|y| (x0..x0 + 5).all(|x| img.get(x as i64, y as i64) == first)), "block {lx},{ly}");
         }
-        assert_eq!(img.get(0, 0), None, "the margin is transparent");
+        assert!(img.get(0, 0).is_some() && img.get(699, 699).is_some(), "no margin");
+        assert_ne!(img.get(87, 2), img.get(88, 2), "a8 ends where b8 starts");
         let png = img.png();
         assert!(png.starts_with(b"\x89PNG"));
         assert_eq!(crc32(b"IEND"), 0xae42_6082);
         let sent = transmit(&png, 2);
         assert!(sent.starts_with("\x1b_Ga=t,f=100,i=2,") && !sent.contains("a=p"), "sent, not shown");
-        assert_eq!(show(2, 3, 5, 40, 20), "\x1b[3;5H\x1b_Ga=p,i=2,c=40,r=20,C=1,z=-1073741825,q=2\x1b\\");
+        assert_eq!(show(2, 3, 5, 40, 20), "\x1b[3;5H\x1b_Ga=p,i=2,c=40,r=20,C=1,z=-1073742824,q=2\x1b\\");
     }
 }
+

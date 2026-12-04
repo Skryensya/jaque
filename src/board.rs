@@ -139,10 +139,6 @@ impl Anim {
     pub fn lift(&self) -> f64 {
         (std::f64::consts::PI * self.t.clamp(0.0, 1.0)).sin()
     }
-    // What hashes it, so an image is sent again only when it shows something else.
-    pub fn key(&self) -> (Motion, i64) {
-        (self.m, (self.t * 100.0).round() as i64)
-    }
 }
 
 // What the board marks, besides the pieces.

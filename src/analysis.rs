@@ -16,6 +16,7 @@ impl Score {
     // "+0.35", "-1.20", "#3", "#-2"
     pub fn text(&self) -> String {
         match self {
+            Score::Cp(cp) if cp.abs() >= crate::review::MATED => (if *cp > 0 { "1-0" } else { "0-1" }).to_string(),
             Score::Cp(cp) => format!("{}{:.2}", if *cp >= 0 { "+" } else { "-" }, cp.abs() as f64 / 100.0),
             Score::Mate(m) => format!("#{m}"),
         }
@@ -53,11 +54,12 @@ pub struct Analysis {
     pub engine_on: bool,
     pub due: Option<Instant>, // when to ask for an evaluation of where it is now
     pub puzzle: Option<crate::puzzle::Run>,
+    pub review: Option<crate::review::Review>, // the computer's analysis, when asked for
 }
 
 impl Analysis {
     pub fn new(start: Chess, title: String, sub: String) -> Analysis {
-        Analysis { title, sub, game_id: None, white_bottom: true, positions: vec![start.clone()], start, moves: vec![], sans: vec![], ply: 0, original: None, lines: vec![], depth: 0, source: String::new(), engine_on: true, due: Some(Instant::now()), puzzle: None }
+        Analysis { title, sub, game_id: None, white_bottom: true, positions: vec![start.clone()], start, moves: vec![], sans: vec![], ply: 0, original: None, lines: vec![], depth: 0, source: String::new(), engine_on: false, due: None, puzzle: None, review: None }
     }
     // A game, from its SAN moves (as the history gives them), ending on its last position.
     pub fn from_sans(start: Chess, sans: &[String], title: String, sub: String) -> Analysis {
@@ -101,6 +103,9 @@ impl Analysis {
         a
     }
 
+    pub fn positions(&self) -> &[Chess] {
+        &self.positions
+    }
     pub fn current(&self) -> &Chess {
         &self.positions[self.ply]
     }
