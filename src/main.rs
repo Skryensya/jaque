@@ -16,6 +16,7 @@ mod review; //  the computer's analysis of a whole game: every move judged, as o
 mod engine; //  Stockfish on this computer, over UCI
 mod lichess; // the Lichess API and its streams
 mod auth; //    signing in with Lichess (OAuth PKCE)
+mod errlog; //  what went wrong, in ~/.jaque/errors.log
 mod store; //   the token and the settings, in ~/.jaque
 mod ui; //      frames, tab bar, hints, modals, text widths
 
@@ -105,6 +106,7 @@ fn run() -> Result<(), String> {
         None => {}
     }
 
+    errlog::start(&store::home());
     let (tx, rx) = mpsc::channel::<Msg>();
     let mut app = App::new(tx.clone(), store::Config::load());
     if let Some(token) = store::token() {

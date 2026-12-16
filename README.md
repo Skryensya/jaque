@@ -27,6 +27,8 @@ Para el tablero de análisis conviene tener Stockfish (`brew install stockfish`)
 
 La primera vez, `⏎` abre Lichess en el navegador, das permiso a jaque y vuelves. El token se guarda en `~/.jaque/token` (solo tú puedes leerlo). Otras formas de entrar: `jaque --token lip_…` o `LICHESS_TOKEN=… jaque`. Para salir: `jaque logout`, o Config → Salir de la cuenta, que además revoca el token.
 
+Lo que falla queda en `~/.jaque/errors.log`, una línea por error.
+
 ## Qué hace
 
 - **Buscar rival**: partidas rápidas (desde 5+5, 6+3 y 8+0, las más rápidas que Lichess cuenta como rápidas) y clásicas (Lichess no deja que las apps busquen partidas bala o relámpago), con puntos o amistosas.

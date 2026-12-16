@@ -482,7 +482,9 @@ impl App {
         self.note = Some((text.into(), Instant::now(), false));
     }
     pub fn warn(&mut self, text: impl Into<String>) {
-        self.note = Some((text.into(), Instant::now(), true));
+        let text = text.into();
+        crate::errlog::error("jaque", &text);
+        self.note = Some((text, Instant::now(), true));
     }
     // A macOS notification through the terminal (OSC 9, as Ghostty, iTerm and kitty read it), only while you are
     // looking elsewhere.

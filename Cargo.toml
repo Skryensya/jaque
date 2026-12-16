@@ -1,12 +1,13 @@
 [package]
 name = "jaque"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Lichess en la terminal"
 license = "MIT"
 repository = "https://github.com/Skryensya/jaque"
 
 [dependencies]
+libc = "0.2"
 crossterm = "0.28"                                    # raw mode, teclas, mouse, foco
 ureq = { version = "2", features = ["json"] }         # HTTP bloqueante, sin runtime async
 serde_json = "1"
